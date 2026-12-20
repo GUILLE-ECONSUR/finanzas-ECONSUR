@@ -13,9 +13,10 @@ import {
 } from 'recharts';
 import { calculateMetrics, csvFromRows, num, sortedBars, toBase100, type Bar } from '@/lib/analytics';
 import { historicalTypes, marketPanels, riskEndpoints, type MarketPanel, type HistoricalType } from '@/lib/catalog';
+import BondAnalysis from '@/components/BondAnalysis';
 
 type Row = Record<string, unknown>;
-type Section = 'overview' | 'markets' | 'history' | 'compare' | 'risk';
+type Section = 'overview' | 'markets' | 'history' | 'compare' | 'bonds' | 'risk';
 type RiskMetrics = Record<string, number | null>;
 
 const refreshChoices = [
@@ -255,6 +256,7 @@ export default function Dashboard() {
     { id: 'markets', label: 'Mercados', icon: <Landmark size={17} /> },
     { id: 'history', label: 'Históricos', icon: <LineChartIcon size={17} /> },
     { id: 'compare', label: 'Comparador', icon: <ArrowLeftRight size={17} /> },
+    { id: 'bonds', label: 'Análisis de bonos', icon: <Landmark size={17} /> },
     { id: 'risk', label: 'Riesgo EOD', icon: <ShieldCheck size={17} /> },
   ];
   const navigate = (next: Section) => { setSection(next); setMobileNav(false); };
@@ -307,7 +309,8 @@ export default function Dashboard() {
           <button className="quick-card" onClick={() => navigate('markets')}><IconBox><Table2 size={18} /></IconBox><strong>Explorador de mercados</strong><span>Acciones, bonos, CEDEARs, ON, letras y más.</span><ChevronRight size={16} /></button>
           <button className="quick-card" onClick={() => navigate('history')}><IconBox tone="green"><LineChartIcon size={18} /></IconBox><strong>Series históricas</strong><span>Precios, retornos, volatilidad y drawdown.</span><ChevronRight size={16} /></button>
           <button className="quick-card" onClick={() => navigate('compare')}><IconBox tone="violet"><ArrowLeftRight size={18} /></IconBox><strong>Comparador base 100</strong><span>Compará trayectorias de activos en una misma escala.</span><ChevronRight size={16} /></button>
-          <button className="quick-card" onClick={() => navigate('risk')}><IconBox tone="amber"><ShieldCheck size={18} /></IconBox><strong>Riesgo y opciones</strong><span>Volatilidad EOD, percentiles y griegas disponibles.</span><ChevronRight size={16} /></button>
+          <button className="quick-card" onClick={() => navigate('bonds')}><IconBox tone="amber"><Landmark size={18} /></IconBox><strong>Análisis de bonos</strong><span>TIR, duration, paridad, convexidad y sensibilidad.</span><ChevronRight size={16} /></button>
+          <button className="quick-card" onClick={() => navigate('risk')}><IconBox tone="violet"><ShieldCheck size={18} /></IconBox><strong>Riesgo y opciones</strong><span>Volatilidad EOD, percentiles y griegas disponibles.</span><ChevronRight size={16} /></button>
         </div></section>
       </>}
 
@@ -352,6 +355,8 @@ export default function Dashboard() {
         {compareSeries.length > 0 && <section className="panel-card chart-panel"><div className="chart-heading"><div><span className="eyebrow">ÍNDICE DE EVOLUCIÓN RELATIVA</span><h3>Comparación base 100</h3><p>La primera observación de cada activo se fija en 100.</p></div><button className="secondary-button small" onClick={() => downloadCsv('comparacion-base-100.csv', buildComparisonRows(compareSeries))}><Download size={14} /> CSV</button></div><div className="large-chart compare-chart"><ResponsiveContainer width="100%" height="100%"><LineChart data={mergeComparison(compareSeries)} margin={{ top: 12, right: 15, left: 0, bottom: 0 }}><CartesianGrid strokeDasharray="3 4" stroke="#edf1f5" vertical={false} /><XAxis dataKey="date" tickFormatter={(v) => String(v).slice(0, 7)} tick={{ fill: '#8b98a8', fontSize: 10 }} axisLine={false} tickLine={false} minTickGap={36} /><YAxis domain={['auto','auto']} tick={{ fill: '#8b98a8', fontSize: 10 }} axisLine={false} tickLine={false} width={55} /><Tooltip labelFormatter={(v) => formatDate(v)} formatter={(v, name) => [fmt(v), String(name)]} contentStyle={{ border: '1px solid #e4eaf1', borderRadius: 8, fontSize: 11 }} /><ReferenceLine y={100} stroke="#b8c4d1" strokeDasharray="4 4" />{compareSeries.map((s, i) => <Line key={s.ticker} type="monotone" dataKey={s.ticker} stroke={['#2878bd','#13a284','#9470c9','#d18b42','#bd627c'][i % 5]} strokeWidth={2} dot={false} connectNulls />)}</LineChart></ResponsiveContainer></div><div className="compare-legend">{compareSeries.map((s, i) => <span key={s.ticker}><i className={`legend-dot tone-${i}`} />{s.ticker}</span>)}</div></section>}
         {!compareSeries.length && !compareError && <div className="panel-card history-empty"><EmptyState icon={<ArrowLeftRight size={23} />} title="Armá una comparación" body="Ingresá dos o más tickers del mismo tipo de activo. El comparador admite hasta cinco series en simultáneo." /></div>}
       </>}
+
+      {section === 'bonds' && <BondAnalysis quotes={bonds} onRefresh={() => void loadMarkets()} />}
 
       {section === 'risk' && <>
         <SectionHeading eyebrow="ANÁLISIS EOD · VOLATILIDAD" title="Riesgo y opciones" description="Consultá métricas de volatilidad implícita e histórica, percentiles y una cadena de opciones cuando el proveedor tenga cobertura." />
