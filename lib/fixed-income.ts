@@ -1,33 +1,39 @@
+// Motor de renta fija. Unidad de cálculo: 100 VN originales.
+// Devengamiento de cupones: 30/360 sobre el residual al inicio del período.
+// Descuento (TIR efectiva anual): ACT/365 por defecto (convención de mercado local).
+
 export type DayCountConvention = 'ACT/365' | 'ACT/360' | '30/360';
 
-export type BondCashFlow = {
-  id: number;
-  date: string;
-  coupon: number;
-  amortization: number;
+export type Flow = { date: string; coupon: number; amortization: number };
+
+/** Período de cupón de un bono con cronograma conocido. */
+export type Period = {
+  start: string;        // inicio del devengamiento (fecha nominal)
+  end: string;          // fin del devengamiento (fecha nominal)
+  pay: string;          // fecha efectiva de pago (ajustada por fin de semana)
+  ratePct: number;      // tasa anual vigente en el período (%)
+  residualStart: number;// capital residual al inicio (sobre 100 VN)
+  coupon: number;       // cupón por 100 VN originales
+  amortization: number; // amortización por 100 VN originales pagada en `pay`
 };
 
 export type BondAnalysisInput = {
   settlementDate: string;
-  priceInput: number;
-  priceType: 'clean' | 'dirty';
+  cleanPrice: number;
   accruedInterest: number;
-  residualPrincipal: number;
-  annualCoupon: number;
+  residual: number;
+  currentRatePct: number;
   dayCount: DayCountConvention;
-  cashFlows: BondCashFlow[];
+  flows: Flow[];
 };
 
-export type ValuedCashFlow = BondCashFlow & {
-  days: number;
-  yearFraction: number;
-  total: number;
-  presentValue: number;
-  pvWeight: number;
+export type ValuedFlow = Flow & {
+  days: number; yearFraction: number; total: number; presentValue: number; pvWeight: number;
 };
 
-export type BondAnalysis = {
-  yield: number;
+export type BondResult = {
+  yield: number;            // TIR efectiva anual
+  yieldSemiannualTna: number; // TNA con capitalización semestral equivalente
   cleanPrice: number;
   dirtyPrice: number;
   accruedInterest: number;
@@ -38,15 +44,42 @@ export type BondAnalysis = {
   modifiedDuration: number;
   convexity: number;
   dv01: number;
-  valuedFlows: ValuedCashFlow[];
+  valuedFlows: ValuedFlow[];
 };
 
-function parseUtcDate(value: string): Date | null {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
-  if (!match) return null;
-  const date = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])));
-  if (date.getUTCFullYear() !== Number(match[1]) || date.getUTCMonth() !== Number(match[2]) - 1 || date.getUTCDate() !== Number(match[3])) return null;
-  return date;
+/* ---------- fechas ---------- */
+export function parseUtcDate(value: string): Date | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(value);
+  if (!m) return null;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  if (d.getUTCFullYear() !== Number(m[1]) || d.getUTCMonth() !== Number(m[2]) - 1 || d.getUTCDate() !== Number(m[3])) return null;
+  return d;
+}
+export function formatIsoDate(date: Date): string {
+  return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}-${String(date.getUTCDate()).padStart(2, '0')}`;
+}
+export function addDays(iso: string, days: number): string {
+  const d = parseUtcDate(iso);
+  if (!d) return iso;
+  d.setUTCDate(d.getUTCDate() + days);
+  return formatIsoDate(d);
+}
+export function isWeekend(iso: string): boolean {
+  const d = parseUtcDate(iso);
+  if (!d) return false;
+  const w = d.getUTCDay();
+  return w === 0 || w === 6;
+}
+/** Siguiente día hábil (solo fines de semana; no incorpora feriados). */
+export function nextBusinessDay(iso: string): string {
+  let d = addDays(iso, 1);
+  while (isWeekend(d)) d = addDays(d, 1);
+  return d;
+}
+export function rollForward(iso: string): string {
+  let d = iso;
+  while (isWeekend(d)) d = addDays(d, 1);
+  return d;
 }
 
 export function yearFraction(from: string, to: string, convention: DayCountConvention): number | null {
@@ -54,173 +87,148 @@ export function yearFraction(from: string, to: string, convention: DayCountConve
   const end = parseUtcDate(to);
   if (!start || !end || end.getTime() < start.getTime()) return null;
   if (convention === '30/360') {
-    const y1 = start.getUTCFullYear();
-    const y2 = end.getUTCFullYear();
-    const m1 = start.getUTCMonth() + 1;
-    const m2 = end.getUTCMonth() + 1;
-    const isLastDayOfFebruary = (date: Date) => date.getUTCMonth() === 1 && date.getUTCDate() === new Date(Date.UTC(date.getUTCFullYear(), 2, 0)).getUTCDate();
+    const lastFeb = (date: Date) => date.getUTCMonth() === 1 && date.getUTCDate() === new Date(Date.UTC(date.getUTCFullYear(), 2, 0)).getUTCDate();
     let d1 = start.getUTCDate();
     let d2 = end.getUTCDate();
-    if (d1 === 31 || isLastDayOfFebruary(start)) d1 = 30;
-    if (isLastDayOfFebruary(start) && isLastDayOfFebruary(end)) d2 = 30;
-    else if (d2 === 31 && d1 === 30) d2 = 30;
-    return (360 * (y2 - y1) + 30 * (m2 - m1) + d2 - d1) / 360;
+    if (d1 === 31 || lastFeb(start)) d1 = 30;
+    if (d2 === 31 && d1 === 30) d2 = 30;
+    return (360 * (end.getUTCFullYear() - start.getUTCFullYear()) + 30 * (end.getUTCMonth() - start.getUTCMonth()) + d2 - d1) / 360;
   }
   const days = (end.getTime() - start.getTime()) / 86_400_000;
   return days / (convention === 'ACT/360' ? 360 : 365);
 }
 
-function presentValueAtYield(flows: { amount: number; time: number }[], rate: number): number {
+/* ---------- cronogramas ---------- */
+export function rateAt(steps: { from: string; ratePct: number }[], date: string): number {
+  let rate = steps[0]?.ratePct ?? 0;
+  for (const s of steps) if (s.from <= date) rate = s.ratePct;
+  return rate;
+}
+
+/** Capital residual (sobre 100) a la fecha de liquidación: descuenta amortizaciones ya pagadas. */
+export function residualAt(periods: Period[], settlement: string): number {
+  if (!periods.length) return 0;
+  let residual = periods[0].residualStart;
+  for (const p of periods) if (p.pay <= settlement) residual -= p.amortization;
+  return Math.max(0, residual);
+}
+
+/** Interés corrido (30/360) del primer período no pagado. */
+export function accruedAt(periods: Period[], settlement: string): { accrued: number; ratePct: number } {
+  const p = periods.find((x) => x.pay > settlement);
+  if (!p || settlement < p.start) return { accrued: 0, ratePct: p?.ratePct ?? 0 };
+  const upTo = settlement < p.end ? settlement : p.end;
+  const yf = yearFraction(p.start, upTo, '30/360') ?? 0;
+  return { accrued: p.ratePct / 100 * p.residualStart * yf, ratePct: p.ratePct };
+}
+
+export function flowsAfter(periods: Period[], settlement: string): Flow[] {
+  return periods.filter((p) => p.pay > settlement).map((p) => ({ date: p.pay, coupon: p.coupon, amortization: p.amortization }));
+}
+
+/* ---------- valuación ---------- */
+function pv(flows: { amount: number; time: number }[], rate: number): number {
   if (rate <= -1) return Number.POSITIVE_INFINITY;
-  return flows.reduce((sum, flow) => sum + flow.amount / Math.pow(1 + rate, flow.time), 0);
+  let sum = 0;
+  for (const f of flows) sum += f.amount / Math.pow(1 + rate, f.time);
+  return sum;
 }
 
-function solveYield(flows: { amount: number; time: number }[], dirtyPrice: number): number | null {
-  const npvDifference = (rate: number) => presentValueAtYield(flows, rate) - dirtyPrice;
-  let low = -0.999999;
+function solveYield(flows: { amount: number; time: number }[], dirty: number): number | null {
+  let low = -0.9999;
   let high = 1;
-  const lowValue = npvDifference(low);
-  if (Number.isNaN(lowValue) || lowValue <= 0) return null;
-  let highValue = npvDifference(high);
-  while (highValue > 0 && high < 1_000_000) {
-    high = high * 2 + 1;
-    highValue = npvDifference(high);
+  if (pv(flows, low) - dirty <= 0) return null;
+  while (pv(flows, high) - dirty > 0 && high < 1e6) high = high * 2 + 1;
+  if (pv(flows, high) - dirty > 0) return null;
+  for (let i = 0; i < 100; i += 1) {
+    const mid = (low + high) / 2;
+    if (pv(flows, mid) - dirty > 0) low = mid; else high = mid;
   }
-  if (!Number.isFinite(highValue) || highValue > 0) return null;
-  for (let i = 0; i < 180; i += 1) {
-    const middle = (low + high) / 2;
-    const value = npvDifference(middle);
-    if (value > 0) low = middle;
-    else high = middle;
-  }
-  const result = (low + high) / 2;
-  return Number.isFinite(result) ? result : null;
+  return (low + high) / 2;
 }
 
-export function priceAtYield(cashFlows: BondCashFlow[], settlementDate: string, dayCount: DayCountConvention, rate: number): number | null {
+export function priceAtYield(flows: Flow[], settlement: string, dayCount: DayCountConvention, rate: number): number | null {
   if (!Number.isFinite(rate) || rate <= -1) return null;
-  const flows = cashFlows.flatMap((flow) => {
-    const time = yearFraction(settlementDate, flow.date, dayCount);
-    const amount = flow.coupon + flow.amortization;
-    return time !== null && time > 0 && amount > 0 ? [{ amount, time }] : [];
+  const f = flows.flatMap((x) => {
+    const t = yearFraction(settlement, x.date, dayCount);
+    const a = x.coupon + x.amortization;
+    return t !== null && t > 0 && a > 0 ? [{ amount: a, time: t }] : [];
   });
-  if (!flows.length) return null;
-  const price = presentValueAtYield(flows, rate);
-  return Number.isFinite(price) ? price : null;
+  return f.length ? pv(f, rate) : null;
 }
 
-export function analyzeBond(input: BondAnalysisInput): { result: BondAnalysis | null; error: string | null } {
+export function analyzeBond(input: BondAnalysisInput): { result: BondResult | null; error: string | null } {
   if (!parseUtcDate(input.settlementDate)) return { result: null, error: 'Ingresá una fecha de liquidación válida.' };
-  if (!Number.isFinite(input.priceInput) || input.priceInput <= 0) return { result: null, error: 'Ingresá un precio de mercado positivo.' };
-  if (!Number.isFinite(input.accruedInterest) || input.accruedInterest < 0) return { result: null, error: 'El interés corrido no puede ser negativo.' };
-  if (!Number.isFinite(input.residualPrincipal) || input.residualPrincipal <= 0) return { result: null, error: 'El valor residual debe ser mayor que cero.' };
+  if (!Number.isFinite(input.cleanPrice) || input.cleanPrice <= 0) return { result: null, error: 'Ingresá un precio de mercado positivo.' };
+  const accrued = Number.isFinite(input.accruedInterest) ? Math.max(0, input.accruedInterest) : 0;
+  const dirty = input.cleanPrice + accrued;
 
-  const accruedInterest = input.accruedInterest;
-  const dirtyPrice = input.priceType === 'clean' ? input.priceInput + accruedInterest : input.priceInput;
-  const cleanPrice = input.priceType === 'clean' ? input.priceInput : input.priceInput - accruedInterest;
-  if (dirtyPrice <= 0 || cleanPrice <= 0) return { result: null, error: 'El precio sucio y el precio limpio deben ser positivos. Revisá el interés corrido y la base de cotización.' };
+  const valued = input.flows
+    .map((f) => ({ f, t: yearFraction(input.settlementDate, f.date, input.dayCount), total: f.coupon + f.amortization }))
+    .filter((x) => x.t !== null && x.t > 0 && x.total > 0)
+    .sort((a, b) => a.f.date.localeCompare(b.f.date));
+  if (!valued.length) return { result: null, error: 'No quedan flujos futuros posteriores a la liquidación.' };
 
-  for (const flow of input.cashFlows) {
-    if (!Number.isFinite(flow.coupon) || !Number.isFinite(flow.amortization) || flow.coupon < 0 || flow.amortization < 0) {
-      return { result: null, error: 'Cada cupón y amortización debe ser un número válido y no negativo.' };
-    }
-    if (flow.coupon + flow.amortization > 0 && !parseUtcDate(flow.date)) {
-      return { result: null, error: 'Cada flujo con importe debe tener una fecha válida.' };
-    }
-  }
+  const simple = valued.map((x) => ({ amount: x.total, time: x.t as number }));
+  const y = solveYield(simple, dirty);
+  if (y === null) return { result: null, error: 'No se pudo hallar una TIR superior a −100%. Revisá precio, moneda y escala (por 100 VN).' };
 
-  const valuedFlows = input.cashFlows
-    .map((flow) => {
-      const fraction = yearFraction(input.settlementDate, flow.date, input.dayCount);
-      const total = flow.coupon + flow.amortization;
-      return { flow, fraction, total };
-    })
-    .filter((x) => x.fraction !== null && x.fraction > 0 && x.total > 0)
-    .sort((a, b) => a.flow.date.localeCompare(b.flow.date));
-
-  if (!valuedFlows.length) return { result: null, error: 'Cargá al menos un flujo positivo con fecha posterior a la liquidación.' };
-
-  const simplifiedFlows = valuedFlows.map((x) => ({ amount: x.total, time: x.fraction as number }));
-  const yieldRate = solveYield(simplifiedFlows, dirtyPrice);
-  if (yieldRate === null) return { result: null, error: 'No se pudo encontrar una TIR real superior a -100%. Revisá precio, moneda, escala y flujos futuros.' };
-
-  const flowsWithPv = valuedFlows.map((x) => {
-    const time = x.fraction as number;
-    const presentValue = x.total / Math.pow(1 + yieldRate, time);
-    return { ...x, presentValue, time };
-  });
-  const pvSum = flowsWithPv.reduce((sum, x) => sum + x.presentValue, 0);
-  const macaulayDuration = flowsWithPv.reduce((sum, x) => sum + x.time * x.presentValue, 0) / dirtyPrice;
-  const modifiedDuration = macaulayDuration / (1 + yieldRate);
-  const convexity = flowsWithPv.reduce((sum, x) => sum + x.time * (x.time + 1) * x.presentValue, 0) / (dirtyPrice * Math.pow(1 + yieldRate, 2));
-  const technicalValue = input.residualPrincipal + accruedInterest;
-  const annualCoupon = Math.max(0, input.annualCoupon);
+  const withPv = valued.map((x) => ({ ...x, time: x.t as number, presentValue: x.total / Math.pow(1 + y, x.t as number) }));
+  const pvSum = withPv.reduce((s, x) => s + x.presentValue, 0);
+  const mac = withPv.reduce((s, x) => s + x.time * x.presentValue, 0) / pvSum;
+  const mod = mac / (1 + y);
+  const convexity = withPv.reduce((s, x) => s + x.time * (x.time + 1) * x.presentValue, 0) / (pvSum * (1 + y) ** 2);
+  const technical = input.residual + accrued;
+  const basis = input.dayCount === '30/360' || input.dayCount === 'ACT/360' ? 360 : 365;
 
   return {
     result: {
-      yield: yieldRate,
-      cleanPrice,
-      dirtyPrice,
-      accruedInterest,
-      technicalValue,
-      parity: technicalValue > 0 ? dirtyPrice / technicalValue * 100 : Number.NaN,
-      currentYield: annualCoupon > 0 ? annualCoupon / cleanPrice * 100 : null,
-      macaulayDuration,
-      modifiedDuration,
-      convexity,
-      dv01: dirtyPrice * modifiedDuration * 0.0001,
-      valuedFlows: flowsWithPv.map((x) => ({
-        ...x.flow,
-        days: Math.round(x.time * (input.dayCount === 'ACT/360' ? 360 : input.dayCount === '30/360' ? 360 : 365)),
-        yearFraction: x.time,
-        total: x.total,
-        presentValue: x.presentValue,
-        pvWeight: pvSum > 0 ? x.presentValue / pvSum : 0,
+      yield: y,
+      yieldSemiannualTna: 2 * (Math.sqrt(1 + y) - 1),
+      cleanPrice: input.cleanPrice, dirtyPrice: dirty, accruedInterest: accrued, technicalValue: technical,
+      parity: technical > 0 ? dirty / technical * 100 : Number.NaN,
+      // Cupón corriente: cupón anual sobre capital residual / precio limpio.
+      currentYield: input.currentRatePct > 0 ? input.currentRatePct / 100 * input.residual / input.cleanPrice * 100 : null,
+      macaulayDuration: mac, modifiedDuration: mod, convexity,
+      dv01: pvSum * mod * 0.0001,
+      valuedFlows: withPv.map((x) => ({
+        ...x.f, days: Math.round(x.time * basis), yearFraction: x.time, total: x.total,
+        presentValue: x.presentValue, pvWeight: pvSum > 0 ? x.presentValue / pvSum : 0,
       })),
     },
     error: null,
   };
 }
 
-export function formatIsoDate(date: Date): string {
-  return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}-${String(date.getUTCDate()).padStart(2, '0')}`;
+/** Valuación completa a partir de un cronograma de períodos y un precio limpio. */
+export function valueFromPeriods(periods: Period[], settlement: string, cleanPrice: number, dayCount: DayCountConvention) {
+  const { accrued, ratePct } = accruedAt(periods, settlement);
+  return analyzeBond({
+    settlementDate: settlement, cleanPrice, accruedInterest: accrued,
+    residual: residualAt(periods, settlement), currentRatePct: ratePct, dayCount,
+    flows: flowsAfter(periods, settlement),
+  });
 }
 
-function addMonthsKeepingDay(date: Date, months: number): Date {
-  const year = date.getUTCFullYear();
-  const month = date.getUTCMonth() + months;
-  const targetMonth = new Date(Date.UTC(year, month, 1));
-  const lastDay = new Date(Date.UTC(targetMonth.getUTCFullYear(), targetMonth.getUTCMonth() + 1, 0)).getUTCDate();
-  targetMonth.setUTCDate(Math.min(date.getUTCDate(), lastDay));
-  return targetMonth;
-}
-
-export function generateBulletFlows(args: {
-  settlementDate: string;
-  firstCouponDate: string;
-  maturityDate: string;
-  annualCouponPct: number;
-  frequency: 1 | 2 | 4 | 12;
-}): BondCashFlow[] {
-  const settlement = parseUtcDate(args.settlementDate);
-  const first = parseUtcDate(args.firstCouponDate);
-  const maturity = parseUtcDate(args.maturityDate);
-  if (!settlement || !first || !maturity || first.getTime() <= settlement.getTime() || maturity.getTime() < first.getTime() || args.annualCouponPct < 0) return [];
-  const monthStep = 12 / args.frequency;
-  const couponAmount = 100 * args.annualCouponPct / 100 / args.frequency;
-  const flows: BondCashFlow[] = [];
-  let current = new Date(first.getTime());
-  let id = 1;
-  while (current <= maturity && flows.length < 120) {
-    const isMaturity = current.getTime() >= maturity.getTime();
-    const date = isMaturity ? maturity : current;
-    flows.push({ id: id++, date: formatIsoDate(date), coupon: couponAmount, amortization: isMaturity ? 100 : 0 });
-    if (isMaturity) break;
-    const next = addMonthsKeepingDay(current, monthStep);
-    current = next.getTime() > maturity.getTime() ? new Date(maturity.getTime()) : next;
+/** Serie histórica de indicadores: la fecha de la barra es la de concertación; liquida T+1 hábil. */
+export function historicalIndicators(periods: Period[], bars: { date: string | null; c?: number | null }[], dayCount: DayCountConvention) {
+  const out: { date: string; price: number; ytm: number | null; parity: number | null; duration: number | null; dirty: number | null }[] = [];
+  const first = periods[0]?.start ?? '';
+  const last = periods[periods.length - 1]?.pay ?? '';
+  for (const bar of bars) {
+    const price = Number(bar.c);
+    if (!bar.date || !Number.isFinite(price) || price <= 0) continue;
+    const date = bar.date.slice(0, 10);
+    const settle = nextBusinessDay(date);
+    if (settle <= first || settle >= last) { out.push({ date, price, ytm: null, parity: null, duration: null, dirty: null }); continue; }
+    const { result } = valueFromPeriods(periods, settle, price, dayCount);
+    out.push({
+      date, price,
+      ytm: result ? result.yield * 100 : null,
+      parity: result && Number.isFinite(result.parity) ? result.parity : null,
+      duration: result ? result.modifiedDuration : null,
+      dirty: result ? result.dirtyPrice : null,
+    });
   }
-  if (flows.length && flows[flows.length - 1].date !== args.maturityDate) {
-    flows.push({ id, date: args.maturityDate, coupon: couponAmount, amortization: 100 });
-  }
-  return flows;
+  return out;
 }
