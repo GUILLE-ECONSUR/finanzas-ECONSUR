@@ -1,253 +1,308 @@
 'use client';
 
-import { useMemo, useState } from 'react';
-import { AlertTriangle, CalendarDays, Download, Info, Plus, RefreshCw, Trash2, TrendingUp } from 'lucide-react';
-import { analyzeBond, generateBulletFlows, priceAtYield, type BondCashFlow, type DayCountConvention } from '@/lib/fixed-income';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, Download, Info, RefreshCw, Search, TrendingUp } from 'lucide-react';
+import {
+  Bar as RBar, BarChart, CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Scatter, ScatterChart, Tooltip, XAxis, YAxis, LabelList,
+} from 'recharts';
+import { num, sortedBars, type Bar } from '@/lib/analytics';
+import {
+  analyzeBond, historicalIndicators, nextBusinessDay, priceAtYield, valueFromPeriods, type DayCountConvention, type Flow,
+} from '@/lib/fixed-income';
+import {
+  buildPeriods, catalogAsOf, categoryLabels, instrumentById, instruments, type Category, type Instrument,
+} from '@/lib/bond-catalog';
 
 type Row = Record<string, unknown>;
-type EditableFlow = { id: number; date: string; coupon: string; amortization: string };
-type PriceType = 'clean' | 'dirty';
+type PriceField = 'c' | 'px_bid' | 'px_ask' | 'manual';
+type Metric = 'ytm' | 'price' | 'parity' | 'duration';
+type HistState = { status: 'loading' | 'ok' | 'error'; bars: Bar[]; message?: string };
 
-function numberFrom(value: string): number {
-  if (value.trim() === '') return Number.NaN;
-  return Number(value.replace(',', '.'));
-}
+const COLORS = ['#2878bd', '#159a80', '#c95b65', '#ba8135', '#8667bd', '#4a5568'];
+const metricLabels: Record<Metric, string> = { ytm: 'TIR (% efectiva anual)', price: 'Precio limpio', parity: 'Paridad (%)', duration: 'Duration modificada (años)' };
+const ranges = [{ label: '3M', months: 3 }, { label: '6M', months: 6 }, { label: '1A', months: 12 }, { label: '2A', months: 24 }, { label: 'Todo', months: 0 }];
+
 function fmt(value: number | null | undefined, digits = 2): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
   return new Intl.NumberFormat('es-AR', { minimumFractionDigits: digits, maximumFractionDigits: digits }).format(value);
 }
-function fmtPct(value: number | null | undefined, digits = 2): string {
-  return value === null || value === undefined || !Number.isFinite(value) ? '—' : `${fmt(value * 100, digits)}%`;
-}
-function localToday(): string {
+const fmtPct = (v: number | null | undefined, d = 2) => (v === null || v === undefined || !Number.isFinite(v) ? '—' : `${fmt(v * 100, d)}%`);
+function today(): string {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
+function fmtDate(iso: string) {
+  const [y, m, d] = iso.slice(0, 10).split('-');
+  return `${d}/${m}/${y}`;
+}
 function csvDownload(filename: string, rows: Record<string, unknown>[]) {
   if (!rows.length) return;
-  const columns = Object.keys(rows[0]);
-  const escape = (v: unknown) => `"${String(v ?? '').replaceAll('"', '""')}"`;
-  const content = [columns.map(escape).join(','), ...rows.map((r) => columns.map((c) => escape(r[c])).join(','))].join('\r\n');
-  const url = URL.createObjectURL(new Blob(['\ufeff', content], { type: 'text/csv;charset=utf-8;' }));
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = filename;
-  anchor.click();
-  URL.revokeObjectURL(url);
+  const cols = Object.keys(rows[0]);
+  const esc = (v: unknown) => `"${String(v ?? '').replaceAll('"', '""')}"`;
+  const body = [cols.map(esc).join(','), ...rows.map((r) => cols.map((c) => esc(r[c])).join(','))].join('\r\n');
+  const url = URL.createObjectURL(new Blob(['\ufeff', body], { type: 'text/csv;charset=utf-8;' }));
+  const a = document.createElement('a');
+  a.href = url; a.download = filename; a.click(); URL.revokeObjectURL(url);
 }
-
-function BondMetric({ label, value, detail, highlight = false }: { label: string; value: string; detail: string; highlight?: boolean }) {
-  return <div className={`bond-metric ${highlight ? 'highlight' : ''}`}>
-    <span>{label}</span>
-    <strong>{value}</strong>
-    <small>{detail}</small>
-  </div>;
+function Metric({ label, value, detail, highlight = false }: { label: string; value: string; detail: string; highlight?: boolean }) {
+  return <div className={`bond-metric ${highlight ? 'highlight' : ''}`}><span>{label}</span><strong>{value}</strong><small>{detail}</small></div>;
 }
+function quotePrice(row: Row | undefined, field: PriceField): number | null {
+  if (!row || field === 'manual') return null;
+  const v = num(row[field]);
+  return v !== null && v > 0 ? v : null;
+}
+const badge = (v: Instrument['verification']) => v === 'verificado' ? 'Verificado' : v === 'parcial' ? 'Parcial' : 'Sin verificar';
 
 export default function BondAnalysis({ quotes, onRefresh }: { quotes: Row[]; onRefresh: () => void }) {
-  const [ticker, setTicker] = useState('AL30');
-  const [priceInput, setPriceInput] = useState('');
-  const [priceType, setPriceType] = useState<PriceType>('clean');
-  const [currency, setCurrency] = useState('ARS');
-  const [bondType, setBondType] = useState('Nominal fijo');
-  const [settlementDate, setSettlementDate] = useState(localToday());
+  const [selectedId, setSelectedId] = useState('AL30');
+  const [priceField, setPriceField] = useState<PriceField>('c');
+  const [quoteSymbol, setQuoteSymbol] = useState('');
+  const [manualPrice, setManualPrice] = useState('');
+  const [payoff, setPayoff] = useState('');
+  const [settlementDate, setSettlementDate] = useState(() => nextBusinessDay(today()));
   const [dayCount, setDayCount] = useState<DayCountConvention>('ACT/365');
-  const [accruedInterest, setAccruedInterest] = useState('0');
-  const [residualPrincipal, setResidualPrincipal] = useState('100');
-  const [annualCoupon, setAnnualCoupon] = useState('0');
-  const [flows, setFlows] = useState<EditableFlow[]>([]);
-  const [builderFirstDate, setBuilderFirstDate] = useState('');
-  const [builderMaturity, setBuilderMaturity] = useState('');
-  const [builderCoupon, setBuilderCoupon] = useState('');
-  const [builderFrequency, setBuilderFrequency] = useState<'1' | '2' | '4' | '12'>('2');
-  const [flowMessage, setFlowMessage] = useState('');
-  const [priceMessage, setPriceMessage] = useState('');
+  const [category, setCategory] = useState<Category | 'all'>('all');
+  const [search, setSearch] = useState('');
+  const [metric, setMetric] = useState<Metric>('ytm');
+  const [rangeMonths, setRangeMonths] = useState(12);
+  const [compare, setCompare] = useState<string[]>([]);
+  const [hist, setHist] = useState<Record<string, HistState>>({});
+  const requested = useRef<Set<string>>(new Set());
 
-  const tickerQuote = useMemo(() => quotes.find((row) => String(row.symbol ?? '').toUpperCase() === ticker.trim().toUpperCase()), [quotes, ticker]);
-  const flowValues: BondCashFlow[] = useMemo(() => flows.map((flow) => ({
-    id: flow.id,
-    date: flow.date,
-    coupon: numberFrom(flow.coupon),
-    amortization: numberFrom(flow.amortization),
-  })), [flows]);
+  const inst = instrumentById(selectedId) ?? instruments[0];
+  const quoteMap = useMemo(() => {
+    const m = new Map<string, Row>();
+    for (const r of quotes) m.set(String(r.symbol ?? '').toUpperCase(), r);
+    return m;
+  }, [quotes]);
 
-  const analysis = useMemo(() => analyzeBond({
-    settlementDate,
-    priceInput: numberFrom(priceInput),
-    priceType,
-    accruedInterest: numberFrom(accruedInterest),
-    residualPrincipal: numberFrom(residualPrincipal),
-    annualCoupon: numberFrom(annualCoupon),
-    dayCount,
-    cashFlows: flowValues,
-  }), [settlementDate, priceInput, priceType, accruedInterest, residualPrincipal, annualCoupon, dayCount, flowValues]);
+  const availableSymbols = useMemo(() => inst.quoteSymbols.filter((s) => quoteMap.has(s.toUpperCase())), [inst, quoteMap]);
+  const activeSymbol = availableSymbols.includes(quoteSymbol) ? quoteSymbol : availableSymbols[0] ?? '';
+  const quote = activeSymbol ? quoteMap.get(activeSymbol.toUpperCase()) : undefined;
+  const periods = useMemo(() => buildPeriods(inst), [inst]);
 
-  const useQuote = (field: 'c' | 'px_bid' | 'px_ask') => {
-    const value = tickerQuote?.[field];
-    if (typeof value !== 'number' && (typeof value !== 'string' || value.trim() === '')) {
-      setPriceMessage('Data912 no devolvió ese precio para el ticker seleccionado.');
-      return;
+  const price = priceField === 'manual' ? (Number(manualPrice.replace(',', '.')) || null) : quotePrice(quote, priceField);
+
+  /* ---------- valuación del instrumento seleccionado ---------- */
+  const analysis = (() => {
+    if (inst.info) return { result: null, error: 'Este título no tiene un cronograma verificado: se muestra solo la ficha.', flows: [] as Flow[] };
+    if (price === null) return { result: null, error: 'No hay precio: elegí una cotización de Data912 o ingresá un precio manual.', flows: [] as Flow[] };
+    if (inst.schedule) {
+      const { result, error } = valueFromPeriods(periods, settlementDate, price, dayCount);
+      return { result, error, flows: periods.filter((p) => p.pay > settlementDate).map((p) => ({ date: p.pay, coupon: p.coupon, amortization: p.amortization })) };
     }
-    const parsed = Number(value);
-    if (!Number.isFinite(parsed) || parsed <= 0) {
-      setPriceMessage('La cotización seleccionada no es un precio positivo válido.');
-      return;
-    }
-    setPriceInput(String(parsed));
-    setPriceMessage(`Se copió ${field === 'c' ? 'el último valor' : field === 'px_bid' ? 'el bid' : 'el ask'} de Data912. Confirmá unidad de cotización y si corresponde a precio limpio o sucio.`);
-  };
-
-  const addFlow = () => {
-    const nextId = flows.reduce((max, flow) => Math.max(max, flow.id), 0) + 1;
-    setFlows((previous) => [...previous, { id: nextId, date: '', coupon: '0', amortization: '0' }]);
-    setFlowMessage('');
-  };
-  const updateFlow = (id: number, field: 'date' | 'coupon' | 'amortization', value: string) => {
-    setFlows((previous) => previous.map((flow) => flow.id === id ? { ...flow, [field]: value } : flow));
-  };
-  const removeFlow = (id: number) => setFlows((previous) => previous.filter((flow) => flow.id !== id));
-
-  const generateFlows = () => {
-    const coupon = numberFrom(builderCoupon);
-    if (!Number.isFinite(coupon) || coupon < 0) {
-      setFlowMessage('Ingresá una tasa de cupón anual válida y no negativa.');
-      return;
-    }
-    const generated = generateBulletFlows({
-      settlementDate,
-      firstCouponDate: builderFirstDate,
-      maturityDate: builderMaturity,
-      annualCouponPct: coupon,
-      frequency: Number(builderFrequency) as 1 | 2 | 4 | 12,
-    });
-    if (!generated.length) {
-      setFlowMessage('Revisá las fechas: el primer pago debe ser posterior a la liquidación y el vencimiento no puede ser anterior al primer pago.');
-      return;
-    }
-    setFlows(generated.map((flow) => ({ ...flow, coupon: flow.coupon.toFixed(6), amortization: flow.amortization.toFixed(6) })));
-    setAnnualCoupon(coupon.toString());
-    setResidualPrincipal('100');
-    setFlowMessage(`Se generaron ${generated.length} pagos bullet sobre 100 VN. Revisá especialmente períodos irregulares y el flujo de amortización final.`);
-  };
-
+    const p = Number(payoff.replace(',', '.'));
+    if (!Number.isFinite(p) || p <= 0) return { result: null, error: 'Ingresá el pago final proyectado por 100 VN para calcular la TIR.', flows: [] as Flow[] };
+    const flows: Flow[] = [{ date: inst.maturity, coupon: 0, amortization: p }];
+    const { result, error } = analyzeBond({ settlementDate, cleanPrice: price, accruedInterest: 0, residual: 100, currentRatePct: 0, dayCount, flows });
+    return { result, error, flows };
+  })();
   const result = analysis.result;
-  const validInputsPresent = Boolean(priceInput.trim() || flows.length);
+
   const sensitivity = result ? [200, 100, 50, 25, -25, -50, -100, -200].map((bps) => {
-    const shockedYield = result.yield + bps / 10_000;
-    const shockedPrice = priceAtYield(flowValues, settlementDate, dayCount, shockedYield);
-    return { bps, shockedYield, shockedPrice, changePct: shockedPrice === null ? null : (shockedPrice / result.dirtyPrice - 1) * 100 };
+    const y = result.yield + bps / 10_000;
+    const p = priceAtYield(analysis.flows, settlementDate, dayCount, y);
+    return { bps, y, p, ch: p === null ? null : (p / result.dirtyPrice - 1) * 100 };
   }) : [];
+
+  /* ---------- curva: todos los títulos con cronograma y precio ---------- */
+  const curve = useMemo(() => {
+    const rows: { id: string; ytm: number; dur: number; parity: number; price: number; maturity: string; category: Category; symbol: string }[] = [];
+    for (const i of instruments) {
+      if (!i.schedule) continue;
+      const sym = i.quoteSymbols.find((s) => quoteMap.has(s.toUpperCase()));
+      const q = sym ? quoteMap.get(sym.toUpperCase()) : undefined;
+      const p = quotePrice(q, priceField === 'manual' ? 'c' : priceField);
+      if (!p) continue;
+      const { result: r } = valueFromPeriods(buildPeriods(i), settlementDate, p, dayCount);
+      if (r) rows.push({ id: i.id, ytm: r.yield * 100, dur: r.modifiedDuration, parity: r.parity, price: p, maturity: i.maturity, category: i.category, symbol: sym! });
+    }
+    return rows;
+  }, [quoteMap, settlementDate, dayCount, priceField]);
+  const curveById = useMemo(() => new Map(curve.map((c) => [c.id, c])), [curve]);
+
+  const listed = instruments.filter((i) => (category === 'all' || i.category === category)
+    && (!search.trim() || `${i.id} ${i.name}`.toLowerCase().includes(search.trim().toLowerCase())));
+
+  /* ---------- históricos ---------- */
+  const histIds = useMemo(() => Array.from(new Set([selectedId, ...compare])).filter((id) => instrumentById(id)?.schedule), [selectedId, compare]);
+  const histSymbols = useMemo(() => histIds.map((id) => {
+    const i = instrumentById(id)!;
+    const sym = i.quoteSymbols.find((s) => quoteMap.has(s.toUpperCase())) ?? i.quoteSymbols[0];
+    return { id, symbol: sym };
+  }), [histIds, quoteMap]);
+
+  useEffect(() => {
+    let cancelled = false;
+    for (const { symbol } of histSymbols) {
+      if (requested.current.has(symbol)) continue;
+      requested.current.add(symbol);
+      fetch(`/api/data?path=${encodeURIComponent(`/historical/bonds/${symbol}`)}`)
+        .then(async (res) => {
+          const data = await res.json();
+          if (!res.ok) throw new Error(data?.error ?? `HTTP ${res.status}`);
+          const bars = sortedBars(data);
+          if (!cancelled) setHist((h) => ({ ...h, [symbol]: { status: bars.length ? 'ok' : 'error', bars, message: bars.length ? undefined : 'Data912 no devolvió barras para este símbolo.' } }));
+        })
+        .catch((e: unknown) => { if (!cancelled) setHist((h) => ({ ...h, [symbol]: { status: 'error', bars: [], message: e instanceof Error ? e.message : 'Error de consulta.' } })); });
+    }
+    return () => { cancelled = true; };
+  }, [histSymbols]);
+
+  const histSeries = useMemo(() => {
+    const cutoff = rangeMonths ? (() => { const d = new Date(); d.setMonth(d.getMonth() - rangeMonths); return d.toISOString().slice(0, 10); })() : '';
+    return histSymbols.map(({ id, symbol }) => {
+      const h = hist[symbol];
+      const i = instrumentById(id)!;
+      const rows = h?.status === 'ok' ? historicalIndicators(buildPeriods(i), h.bars, dayCount).filter((r) => r.date >= cutoff) : [];
+      return { id, symbol, status: h?.status ?? 'loading', message: h?.message, rows };
+    });
+  }, [histSymbols, hist, rangeMonths, dayCount]);
+
+  const chartData = useMemo(() => {
+    const map = new Map<string, Record<string, number | string | null>>();
+    for (const s of histSeries) {
+      for (const r of s.rows) {
+        const row = map.get(r.date) ?? { date: r.date };
+        const v = metric === 'ytm' ? r.ytm : metric === 'price' ? r.price : metric === 'parity' ? r.parity : r.duration;
+        row[s.id] = v;
+        map.set(r.date, row);
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => String(a.date).localeCompare(String(b.date)));
+  }, [histSeries, metric]);
+
+  const toggleCompare = (id: string) => setCompare((c) => c.includes(id) ? c.filter((x) => x !== id) : c.length >= 4 ? c : [...c, id]);
 
   const exportFlows = () => {
     if (!result) return;
-    const rows = result.valuedFlows.map((flow) => ({
-      ticker: ticker.toUpperCase(), fecha: flow.date, dias: flow.days,
-      cupon: flow.coupon, amortizacion: flow.amortization, flujo_total: flow.total,
-      factor_tiempo: flow.yearFraction, valor_presente: flow.presentValue, ponderacion: flow.pvWeight,
-    }));
-    csvDownload(`${ticker.toUpperCase()}-flujos-y-valoracion.csv`, rows);
+    csvDownload(`${inst.id}-flujos-y-valoracion.csv`, result.valuedFlows.map((f) => ({
+      ticker: inst.id, fecha_pago: f.date, dias: f.days, cupon: f.coupon, amortizacion: f.amortization, flujo_total: f.total, factor_tiempo: f.yearFraction, valor_presente: f.presentValue, ponderacion: f.pvWeight,
+    })));
   };
+  const exportHistory = () => {
+    const rows = histSeries.flatMap((s) => s.rows.map((r) => ({ ticker: s.id, simbolo: s.symbol, fecha: r.date, precio_limpio: r.price, precio_sucio: r.dirty, tir_efectiva_anual_pct: r.ytm, paridad_pct: r.parity, duration_modificada: r.duration })));
+    csvDownload('bonos-historico-tir.csv', rows);
+  };
+
+  const usdPriceWarning = inst.currency === 'USD' && price !== null && (price > 200 || price < 5);
 
   return <>
     <div className="section-heading">
-      <div><div className="eyebrow">RENTA FIJA · VALUACIÓN Y RIESGO</div><h2>Análisis de bonos</h2><p>Calculá rendimiento, duration, paridad y sensibilidad a partir de cotizaciones y flujos de fondos verificables.</p></div>
+      <div><div className="eyebrow">RENTA FIJA · TÍTULOS PÚBLICOS ARGENTINOS</div><h2>Análisis de bonos</h2><p>Flujos de fondos y condiciones de emisión precargados. Elegí un título: TIR, duration, paridad, interés corrido y evolución histórica, con la cotización de Data912.</p></div>
       <button className="secondary-button" onClick={onRefresh}><RefreshCw size={15} /> Actualizar cotizaciones</button>
     </div>
 
-    <section className="panel-card bond-quote-panel">
-      <div className="bond-panel-heading"><div><span className="eyebrow">PRECIO DE MERCADO · DATA912</span><h3>Instrumento y cotización</h3></div><span className="data-count">{quotes.length} especies en el panel</span></div>
-      <div className="bond-form-grid">
-        <label><span>TICKER</span><input list="bond-ticker-list" value={ticker} onChange={(e) => setTicker(e.target.value.toUpperCase())} placeholder="AL30" maxLength={24} /><datalist id="bond-ticker-list">{quotes.map((row, i) => <option key={`${String(row.symbol)}-${i}`} value={String(row.symbol ?? '')} />)}</datalist></label>
-        <label><span>TIPO DE RENDIMIENTO</span><select value={bondType} onChange={(e) => setBondType(e.target.value)}><option>Nominal fijo</option><option>CER · rendimiento real</option><option>Dollar-linked · FX constante</option><option>Tasa variable · flujos proyectados</option></select></label>
-        <label><span>MONEDA / UNIDAD DE FLUJOS</span><select value={currency} onChange={(e) => setCurrency(e.target.value)}><option value="ARS">ARS</option><option value="USD">USD</option><option value="CER">Unidad CER</option><option value="Otra">Otra unidad</option></select></label>
+    <section className="panel-card bx-panel">
+      <div className="bond-panel-heading"><div><span className="eyebrow">PARÁMETROS GENERALES</span><h3>Liquidación, base de días y precio</h3></div><span className="data-count">{quotes.length} especies en Data912 · catálogo al {fmtDate(catalogAsOf)}</span></div>
+      <div className="bx-grid">
+        <label><span>FECHA DE LIQUIDACIÓN</span><input type="date" value={settlementDate} onChange={(e) => setSettlementDate(e.target.value)} /></label>
+        <label><span>BASE DE DESCUENTO DE LA TIR</span><select value={dayCount} onChange={(e) => setDayCount(e.target.value as DayCountConvention)}><option value="ACT/365">ACT/365 (convención de mercado)</option><option value="ACT/360">ACT/360</option><option value="30/360">30/360</option></select></label>
+        <label><span>PRECIO A UTILIZAR</span><select value={priceField} onChange={(e) => setPriceField(e.target.value as PriceField)}><option value="c">Último (Data912)</option><option value="px_bid">Bid (punta compradora)</option><option value="px_ask">Ask (punta vendedora)</option><option value="manual">Manual</option></select></label>
       </div>
-      {tickerQuote ? <div className="bond-live-quote">
-        <div><span>ÚLTIMO DATA912</span><strong>{fmt(Number(tickerQuote.c), 4)}</strong><small className={Number(tickerQuote.pct_change) > 0 ? 'up' : Number(tickerQuote.pct_change) < 0 ? 'down' : ''}>{tickerQuote.pct_change === undefined ? 'Variación —' : `${fmt(Number(tickerQuote.pct_change), 2)}%`}</small></div>
-        <div><span>BID</span><strong>{fmt(Number(tickerQuote.px_bid), 4)}</strong></div>
-        <div><span>ASK</span><strong>{fmt(Number(tickerQuote.px_ask), 4)}</strong></div>
-        <div><span>VOLUMEN</span><strong>{fmt(Number(tickerQuote.v), 0)}</strong></div>
-        <div className="bond-quote-actions"><button className="secondary-button small" onClick={() => useQuote('c')}>Usar último</button><button className="secondary-button small" onClick={() => useQuote('px_bid')}>Usar bid</button><button className="secondary-button small" onClick={() => useQuote('px_ask')}>Usar ask</button></div>
-      </div> : <div className="bond-quote-missing"><Info size={15} /> No hay una cotización coincidente para este ticker en el panel de Data912. Podés ingresar el precio manualmente.</div>}
-      <p className="bond-source-note"><AlertTriangle size={13} /> Data912 entrega precio, puntas y volumen, pero no publica en este endpoint el cronograma contractual de pagos ni la convención de liquidación. Al importar una cotización, verificá ticker, moneda, escala (por ejemplo, por 100 VN) y condición limpia/sucia antes de calcular.</p>
-      {priceMessage && <div className="bond-inline-message">{priceMessage}</div>}
+      <p className="bond-source-note"><AlertTriangle size={13} /> Data912 declara datos con demora (caché de hasta ~2 horas) y fines educativos: el “tiempo real” es el de su último dato. Hoy es domingo: el último precio corresponde a la última rueda. El interés corrido usa 30/360 sobre el residual; los feriados no se incorporan al calendario de pagos (solo fines de semana).</p>
     </section>
 
-    <div className="bond-workspace-grid">
-      <section className="panel-card bond-input-panel">
-        <div className="bond-panel-heading"><div><span className="eyebrow">PARÁMETROS DE VALUACIÓN</span><h3>Precio, liquidación y valor técnico</h3></div></div>
-        <div className="bond-input-grid">
-          <label><span>PRECIO INGRESADO · {currency} / 100 VN</span><input type="number" min="0" step="0.0001" value={priceInput} onChange={(e) => setPriceInput(e.target.value)} placeholder="Ej. 82,50" /></label>
-          <label><span>BASE DEL PRECIO</span><select value={priceType} onChange={(e) => setPriceType(e.target.value as PriceType)}><option value="clean">Limpio (sin interés corrido)</option><option value="dirty">SUCIO (con interés corrido)</option></select></label>
-          <label><span>FECHA DE LIQUIDACIÓN</span><input type="date" value={settlementDate} onChange={(e) => setSettlementDate(e.target.value)} /></label>
-          <label><span>BASE DE DÍAS</span><select value={dayCount} onChange={(e) => setDayCount(e.target.value as DayCountConvention)}><option value="ACT/365">ACT/365</option><option value="ACT/360">ACT/360</option><option value="30/360">30/360 · Bond Basis</option></select></label>
-          <label><span>INTERÉS CORRIDO · {currency} / 100 VN</span><input type="number" step="0.0001" value={accruedInterest} onChange={(e) => setAccruedInterest(e.target.value)} /></label>
-          <label><span>VALOR RESIDUAL AJUSTADO · {currency} / 100 VN</span><input type="number" min="0" step="0.0001" value={residualPrincipal} onChange={(e) => setResidualPrincipal(e.target.value)} /></label>
-          <label><span>CUPÓN ANUAL VIGENTE · {currency} / 100 VN</span><input type="number" min="0" step="0.0001" value={annualCoupon} onChange={(e) => setAnnualCoupon(e.target.value)} /></label>
+    <section className="panel-card bx-panel">
+      <div className="bond-panel-heading"><div><span className="eyebrow">PANEL DE TÍTULOS</span><h3>Todos los títulos del catálogo · TIR a la cotización seleccionada</h3></div>
+        <div className="bx-filters">
+          <div className="bx-search"><Search size={13} /><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Buscar ticker o nombre" /></div>
+          <select value={category} onChange={(e) => setCategory(e.target.value as Category | 'all')}><option value="all">Todas las categorías</option>{(Object.keys(categoryLabels) as Category[]).map((c) => <option key={c} value={c}>{categoryLabels[c]}</option>)}</select>
         </div>
-        <div className="bond-formula-hint"><strong>Convenciones utilizadas</strong><span>Precio sucio = precio limpio + interés corrido. Valor técnico = capital residual ajustado + interés corrido. Paridad = precio sucio / valor técnico × 100.</span></div>
-      </section>
+      </div>
+      <div className="table-scroll bx-table-wrap"><table className="data-table full-table bx-table"><thead><tr><th>Ticker</th><th>Título</th><th>Vencimiento</th><th>Rendimiento / cupón</th><th>Precio</th><th>TIR</th><th>Dur. mod.</th><th>Paridad</th><th>Datos</th><th>Comparar</th></tr></thead><tbody>
+        {listed.map((i) => {
+          const c = curveById.get(i.id);
+          const sym = i.quoteSymbols.find((s) => quoteMap.has(s.toUpperCase()));
+          const q = sym ? quoteMap.get(sym.toUpperCase()) : undefined;
+          const p = quotePrice(q, priceField === 'manual' ? 'c' : priceField);
+          return <tr key={i.id} className={`bx-row ${i.id === selectedId ? 'selected' : ''}`} onClick={() => setSelectedId(i.id)}>
+            <td><strong>{i.id}</strong></td><td>{i.name}</td><td>{fmtDate(i.maturity)}</td><td className="bx-coupon">{i.coupon}</td>
+            <td>{p ? fmt(p, 2) : '—'}</td><td>{c ? `${fmt(c.ytm, 2)}%` : '—'}</td><td>{c ? fmt(c.dur, 2) : '—'}</td><td>{c ? `${fmt(c.parity, 1)}%` : '—'}</td>
+            <td><span className={`bx-badge ${i.verification}`}>{badge(i.verification)}</span></td>
+            <td onClick={(e) => e.stopPropagation()}>{i.schedule ? <input type="checkbox" checked={compare.includes(i.id)} onChange={() => toggleCompare(i.id)} disabled={!compare.includes(i.id) && compare.length >= 4 && i.id !== selectedId} aria-label={`Comparar ${i.id}`} /> : <span className="bx-na">—</span>}</td>
+          </tr>;
+        })}
+      </tbody></table></div>
+      <div className="bond-panel-footnote">Títulos en USD con cronograma verificado se valúan automáticamente con el precio en dólares (cotización D o C). Para letras, bonos en pesos, CER, dólar linked y duales, Data912 y las normas no publican el pago final de forma cerrada: ingresá el pago proyectado y obtené la TIR.</div>
+    </section>
 
-      <section className="panel-card bond-builder-panel">
-        <div className="bond-panel-heading"><div><span className="eyebrow">GENERADOR DE FLUJOS</span><h3>Atajo para bono bullet</h3></div><CalendarDays size={18} /></div>
-        <p className="bond-panel-copy">Genera cupones constantes y devolución del 100% del capital al vencimiento. Para bonos amortizables o con cronogramas irregulares, cargá o editá cada fila manualmente.</p>
-        <div className="bond-builder-grid">
-          <label><span>PRIMER CUPÓN FUTURO</span><input type="date" value={builderFirstDate} onChange={(e) => setBuilderFirstDate(e.target.value)} /></label>
-          <label><span>VENCIMIENTO</span><input type="date" value={builderMaturity} onChange={(e) => setBuilderMaturity(e.target.value)} /></label>
-          <label><span>CUPÓN ANUAL (%)</span><input type="number" min="0" step="0.0001" value={builderCoupon} onChange={(e) => setBuilderCoupon(e.target.value)} placeholder="Ej. 9" /></label>
-          <label><span>PAGOS POR AÑO</span><select value={builderFrequency} onChange={(e) => setBuilderFrequency(e.target.value as typeof builderFrequency)}><option value="1">1 · Anual</option><option value="2">2 · Semestral</option><option value="4">4 · Trimestral</option><option value="12">12 · Mensual</option></select></label>
-        </div>
-        <button className="primary-button bond-generate-button" onClick={generateFlows}><TrendingUp size={15} /> Generar cronograma bullet</button>
-        {flowMessage && <div className="bond-inline-message">{flowMessage}</div>}
-      </section>
-    </div>
+    {curve.length > 1 && <section className="panel-card bx-panel">
+      <div className="bond-panel-heading"><div><span className="eyebrow">CURVA HARD DOLLAR</span><h3>TIR vs. duration modificada</h3><p>Cada punto es un título en USD con cronograma verificado y cotización disponible en Data912.</p></div></div>
+      <div className="bx-chart tall"><ResponsiveContainer width="100%" height="100%"><ScatterChart margin={{ top: 14, right: 24, bottom: 18, left: 4 }}>
+        <CartesianGrid stroke="#e9eef3" strokeDasharray="3 3" />
+        <XAxis type="number" dataKey="dur" name="Duration" tick={{ fontSize: 10 }} label={{ value: 'Duration modificada (años)', position: 'insideBottom', offset: -8, fontSize: 10 }} />
+        <YAxis type="number" dataKey="ytm" name="TIR" unit="%" tick={{ fontSize: 10 }} domain={['auto', 'auto']} />
+        <Tooltip cursor={{ strokeDasharray: '3 3' }} formatter={(v) => typeof v === 'number' ? fmt(v, 2) : String(v)} />
+        <Scatter data={curve} fill="#2878bd"><LabelList dataKey="id" position="top" style={{ fontSize: 9, fill: '#5d7187' }} /></Scatter>
+      </ScatterChart></ResponsiveContainer></div>
+    </section>}
 
-    <section className="panel-card bond-flows-panel">
-      <div className="bond-panel-heading"><div><span className="eyebrow">CRONOGRAMA CONTRACTUAL</span><h3>Flujos futuros · por cada 100 VN originales</h3><p>Ingresá importes en la misma moneda o unidad que el precio. La amortización debe registrarse en la fecha de pago correspondiente.</p></div><div className="bond-flow-actions"><button className="secondary-button small" onClick={addFlow}><Plus size={14} /> Agregar flujo</button><button className="secondary-button small" onClick={() => { setFlows([]); setFlowMessage('Se vació el cronograma.'); }} disabled={!flows.length}><Trash2 size={14} /> Limpiar</button></div></div>
-      {flows.length ? <div className="table-scroll"><table className="data-table full-table bond-flow-table"><thead><tr><th>Fecha de pago</th><th>Cupón</th><th>Amortización</th><th>Total</th><th></th></tr></thead><tbody>{flows.map((flow) => <tr key={flow.id}><td><input className="bond-cell-input date" type="date" value={flow.date} onChange={(e) => updateFlow(flow.id, 'date', e.target.value)} /></td><td><input className="bond-cell-input" type="number" step="0.0001" value={flow.coupon} onChange={(e) => updateFlow(flow.id, 'coupon', e.target.value)} /></td><td><input className="bond-cell-input" type="number" step="0.0001" value={flow.amortization} onChange={(e) => updateFlow(flow.id, 'amortization', e.target.value)} /></td><td>{fmt(numberFrom(flow.coupon) + numberFrom(flow.amortization), 4)}</td><td><button className="bond-remove-flow" onClick={() => removeFlow(flow.id)} title="Eliminar flujo" aria-label="Eliminar flujo"><Trash2 size={15} /></button></td></tr>)}</tbody></table></div> : <div className="bond-empty-flows"><CalendarDays size={21} /><strong>El bono todavía no tiene flujos cargados</strong><span>Usá el generador bullet o agregá manualmente cada pago de cupón y amortización.</span></div>}
-      <div className="bond-table-foot"><span>Se excluyen de la valuación los flujos con fecha igual o anterior a la liquidación.</span>{result && <button className="text-action" onClick={exportFlows}><Download size={14} /> Exportar flujos y valor presente</button>}</div>
+    <section className="panel-card bx-panel">
+      <div className="bond-panel-heading"><div><span className="eyebrow">TÍTULO SELECCIONADO</span><h3>{inst.id} · {inst.name}</h3><p>{categoryLabels[inst.category]} · vence {fmtDate(inst.maturity)} · {inst.law ?? 'ley no verificada'} · {inst.coupon}</p></div><span className={`bx-badge ${inst.verification}`}>{badge(inst.verification)}</span></div>
+      <div className="bx-grid">
+        <label><span>SÍMBOLO DE COTIZACIÓN</span>{availableSymbols.length ? <select value={activeSymbol} onChange={(e) => setQuoteSymbol(e.target.value)}>{availableSymbols.map((s) => <option key={s}>{s}</option>)}</select> : <input disabled value="Sin cotización en Data912" />}</label>
+        {priceField === 'manual' || !availableSymbols.length ? <label><span>PRECIO LIMPIO MANUAL · {inst.currency} / 100 VN</span><input type="number" min="0" step="0.0001" value={manualPrice} onChange={(e) => { setManualPrice(e.target.value); setPriceField('manual'); }} placeholder="Ej. 72,50" /></label>
+          : <div className="bx-quote"><span>COTIZACIÓN</span><strong>{price !== null ? fmt(price, 4) : '—'}</strong><small>{quote ? `Último ${fmt(num(quote.c), 4)} · bid ${fmt(num(quote.px_bid), 4)} · ask ${fmt(num(quote.px_ask), 4)} · var. ${fmt(num(quote.pct_change), 2)}%` : ''}</small></div>}
+        {inst.manual && <label><span>{inst.manual.label.toUpperCase()}</span><input type="number" min="0" step="0.0001" value={payoff} onChange={(e) => setPayoff(e.target.value)} placeholder="Ej. 128,40" /></label>}
+      </div>
+      {inst.notes && <div className="bond-inline-message">{inst.notes}</div>}
+      {usdPriceWarning && <div className="bond-inline-message">El precio ({fmt(price, 2)}) parece fuera de escala para un bono en USD por 100 VN. Verificá que sea la cotización D o C y no la de pesos.</div>}
+      {!availableSymbols.length && <div className="bond-quote-missing"><Info size={15} /> No hay cotización para {inst.quoteSymbols.slice(0, 3).join(' / ')} en el panel de Data912. Podés ingresar un precio manual.</div>}
     </section>
 
     {result ? <>
-      <div className="bond-results-heading"><div><span className="eyebrow">RESULTADOS DE VALUACIÓN · {ticker.toUpperCase()}</span><h3>Indicadores de renta fija</h3><p>TIR calculada a partir del precio sucio y el cronograma ingresado. Tasa efectiva anual bajo la base de días seleccionada.</p></div><span className="bond-result-stamp">{currency} · {dayCount}</span></div>
+      <div className="bond-results-heading"><div><span className="eyebrow">RESULTADOS · {inst.id} · LIQUIDACIÓN {fmtDate(settlementDate)}</span><h3>Indicadores de renta fija</h3><p>TIR efectiva anual a precio sucio. {inst.manual ? 'Calculada sobre el pago final ingresado: es una TIR proyectada.' : 'Flujos del cronograma contractual.'}</p></div><span className="bond-result-stamp">{inst.currency} · {dayCount}</span></div>
       <div className="bond-metrics-grid">
-        <BondMetric label="TIR EFECTIVA ANUAL" value={fmtPct(result.yield)} detail={bondType === 'CER · rendimiento real' ? 'Rendimiento real si los flujos están expresados en unidades CER' : bondType === 'Dollar-linked · FX constante' ? 'Rendimiento a tipo de cambio constante' : 'Rendimiento implícito de los flujos ingresados'} highlight />
-        <BondMetric label="DURATION MACAULAY" value={`${fmt(result.macaulayDuration, 3)} años`} detail="Plazo promedio ponderado de los flujos" />
-        <BondMetric label="DURATION MODIFICADA" value={`${fmt(result.modifiedDuration, 3)} años`} detail="Sensibilidad porcentual aproximada a la TIR" />
-        <BondMetric label="PARIDAD" value={`${fmt(result.parity, 2)}%`} detail={result.parity < 100 ? 'Bajo la par' : result.parity > 100 ? 'Sobre la par' : 'A la par'} />
-        <BondMetric label="VALOR TÉCNICO" value={fmt(result.technicalValue, 4)} detail="Residual ajustado + interés corrido" />
-        <BondMetric label="PRECIO SUCIO" value={fmt(result.dirtyPrice, 4)} detail="Precio comparable con los flujos descontados" />
-        <BondMetric label="CURRENT YIELD" value={result.currentYield === null ? '—' : `${fmt(result.currentYield, 2)}%`} detail="Cupón anual vigente / precio limpio" />
-        <BondMetric label="CONVEXIDAD" value={fmt(result.convexity, 4)} detail="Curvatura de la relación precio–TIR" />
-        <BondMetric label="DV01" value={fmt(result.dv01, 5)} detail={`Cambio aproximado de precio por 1 pb · ${currency}`} />
+        <Metric label="TIR EFECTIVA ANUAL" value={fmtPct(result.yield)} detail={`Equivale a TNA semestral ${fmtPct(result.yieldSemiannualTna)}`} highlight />
+        <Metric label="DURATION MACAULAY" value={`${fmt(result.macaulayDuration, 3)} años`} detail="Plazo medio ponderado de los flujos" />
+        <Metric label="DURATION MODIFICADA" value={`${fmt(result.modifiedDuration, 3)} años`} detail="Sensibilidad aproximada del precio a la TIR" />
+        <Metric label="PARIDAD" value={`${fmt(result.parity, 2)}%`} detail={result.parity < 100 ? 'Bajo la par' : result.parity > 100 ? 'Sobre la par' : 'A la par'} />
+        <Metric label="VALOR TÉCNICO" value={fmt(result.technicalValue, 4)} detail="Residual de capital + interés corrido" />
+        <Metric label="PRECIO SUCIO" value={fmt(result.dirtyPrice, 4)} detail={`Limpio ${fmt(result.cleanPrice, 4)} + corrido ${fmt(result.accruedInterest, 4)}`} />
+        <Metric label="CUPÓN CORRIENTE" value={result.currentYield === null ? '—' : `${fmt(result.currentYield, 2)}%`} detail="Cupón anual sobre residual / precio limpio" />
+        <Metric label="CONVEXIDAD" value={fmt(result.convexity, 3)} detail="Curvatura de la relación precio–TIR" />
+        <Metric label="DV01" value={fmt(result.dv01, 5)} detail="Cambio de precio por 1 pb de TIR" />
       </div>
 
       <div className="bond-results-grid">
         <section className="panel-card bond-sensitivity-panel">
-          <div className="bond-panel-heading"><div><span className="eyebrow">RIESGO DE TASA</span><h3>Escenarios de variación de TIR</h3><p>Revaluación exacta de los flujos con la tasa modificada, no aproximación lineal.</p></div></div>
-          <div className="table-scroll"><table className="data-table full-table"><thead><tr><th>Shock TIR</th><th>Nueva TIR</th><th>Precio teórico</th><th>Variación precio</th></tr></thead><tbody>{sensitivity.map((scenario) => <tr key={scenario.bps}><td className={scenario.bps > 0 ? 'down' : 'up'}>{scenario.bps > 0 ? '+' : '−'}{Math.abs(scenario.bps)} pb</td><td>{fmtPct(scenario.shockedYield)}</td><td>{fmt(scenario.shockedPrice, 4)}</td><td className={scenario.changePct !== null && scenario.changePct > 0 ? 'up' : scenario.changePct !== null && scenario.changePct < 0 ? 'down' : ''}>{scenario.changePct === null ? '—' : `${scenario.changePct > 0 ? '+' : ''}${fmt(scenario.changePct, 3)}%`}</td></tr>)}</tbody></table></div>
-          <div className="bond-panel-footnote">El DV01 y la duration son indicadores locales alrededor de la TIR calculada. Los escenarios completos incorporan la no linealidad del precio para los flujos ingresados.</div>
+          <div className="bond-panel-heading"><div><span className="eyebrow">RIESGO DE TASA</span><h3>Escenarios de variación de TIR</h3><p>Revaluación exacta de los flujos, sin aproximación lineal.</p></div></div>
+          <div className="table-scroll"><table className="data-table full-table"><thead><tr><th>Shock TIR</th><th>Nueva TIR</th><th>Precio sucio teórico</th><th>Variación</th></tr></thead><tbody>{sensitivity.map((s) => <tr key={s.bps}><td className={s.bps > 0 ? 'down' : 'up'}>{s.bps > 0 ? '+' : '−'}{Math.abs(s.bps)} pb</td><td>{fmtPct(s.y)}</td><td>{fmt(s.p, 4)}</td><td className={s.ch !== null && s.ch > 0 ? 'up' : 'down'}>{s.ch === null ? '—' : `${s.ch > 0 ? '+' : ''}${fmt(s.ch, 3)}%`}</td></tr>)}</tbody></table></div>
         </section>
         <section className="panel-card bond-summary-panel">
-          <div className="bond-panel-heading"><div><span className="eyebrow">PUENTE DE PRECIO</span><h3>Descomposición de la cotización</h3></div></div>
-          <div className="bond-bridge-row"><span>Precio limpio</span><strong>{fmt(result.cleanPrice, 4)}</strong></div>
-          <div className="bond-bridge-row"><span>Interés corrido</span><strong>+ {fmt(result.accruedInterest, 4)}</strong></div>
-          <div className="bond-bridge-row total"><span>Precio sucio</span><strong>{fmt(result.dirtyPrice, 4)}</strong></div>
-          <div className="bond-bridge-row"><span>Valor técnico</span><strong>{fmt(result.technicalValue, 4)}</strong></div>
-          <div className="bond-bridge-row total"><span>Paridad</span><strong>{fmt(result.parity, 3)}%</strong></div>
-          <div className="bond-bridge-row"><span>Residual de capital</span><strong>{fmt(numberFrom(residualPrincipal), 4)}</strong></div>
-          <div className="bond-bridge-row"><span>Flujos incluidos</span><strong>{result.valuedFlows.length}</strong></div>
+          <div className="bond-panel-heading"><div><span className="eyebrow">FLUJOS FUTUROS</span><h3>Cupón y amortización por fecha</h3></div></div>
+          <div className="bx-chart"><ResponsiveContainer width="100%" height="100%"><BarChart data={result.valuedFlows.map((f) => ({ date: fmtDate(f.date), Cupón: Number(f.coupon.toFixed(4)), Amortización: Number(f.amortization.toFixed(4)) }))} margin={{ top: 8, right: 8, bottom: 8, left: 0 }}>
+            <CartesianGrid stroke="#e9eef3" strokeDasharray="3 3" /><XAxis dataKey="date" tick={{ fontSize: 9 }} minTickGap={24} /><YAxis tick={{ fontSize: 10 }} /><Tooltip formatter={(v) => fmt(Number(v), 4)} /><Legend wrapperStyle={{ fontSize: 10 }} />
+            <RBar dataKey="Cupón" stackId="a" fill="#2878bd" /><RBar dataKey="Amortización" stackId="a" fill="#159a80" />
+          </BarChart></ResponsiveContainer></div>
         </section>
       </div>
 
       <section className="panel-card bond-pv-panel">
-        <div className="bond-panel-heading"><div><span className="eyebrow">DESCUENTO DE FLUJOS</span><h3>Valor presente y ponderaciones</h3><p>Participación de cada pago en el valor presente total, a la TIR calculada.</p></div></div>
-        <div className="table-scroll"><table className="data-table full-table"><thead><tr><th>Fecha</th><th>Días</th><th>Factor tiempo</th><th>Cupón</th><th>Amortización</th><th>Flujo total</th><th>Valor presente</th><th>Peso</th></tr></thead><tbody>{result.valuedFlows.map((flow) => <tr key={flow.id}><td>{new Intl.DateTimeFormat('es-AR').format(new Date(`${flow.date}T12:00:00`))}</td><td>{flow.days}</td><td>{fmt(flow.yearFraction, 4)}</td><td>{fmt(flow.coupon, 4)}</td><td>{fmt(flow.amortization, 4)}</td><td>{fmt(flow.total, 4)}</td><td>{fmt(flow.presentValue, 4)}</td><td>{fmtPct(flow.pvWeight)}</td></tr>)}</tbody></table></div>
+        <div className="bond-panel-heading"><div><span className="eyebrow">DESCUENTO DE FLUJOS</span><h3>Flujo de fondos y valor presente</h3><p>Por cada 100 VN originales. Pagos que caen en fin de semana se trasladan al día hábil siguiente.</p></div><button className="text-action" onClick={exportFlows}><Download size={14} /> Exportar CSV</button></div>
+        <div className="table-scroll"><table className="data-table full-table"><thead><tr><th>Fecha de pago</th><th>Días</th><th>Factor tiempo</th><th>Cupón</th><th>Amortización</th><th>Flujo total</th><th>Valor presente</th><th>Peso</th></tr></thead><tbody>{result.valuedFlows.map((f, k) => <tr key={`${f.date}-${k}`}><td>{fmtDate(f.date)}</td><td>{f.days}</td><td>{fmt(f.yearFraction, 4)}</td><td>{fmt(f.coupon, 4)}</td><td>{fmt(f.amortization, 4)}</td><td>{fmt(f.total, 4)}</td><td>{fmt(f.presentValue, 4)}</td><td>{fmtPct(f.pvWeight)}</td></tr>)}</tbody></table></div>
       </section>
-    </> : <section className="panel-card bond-no-result">
-      {validInputsPresent && analysis.error ? <><AlertTriangle size={20} /><strong>No se pueden calcular todavía los indicadores</strong><span>{analysis.error}</span></> : <><TrendingUp size={22} /><strong>Completá precio y flujos para calcular el bono</strong><span>La TIR, duration, convexidad y DV01 se derivan de los pagos futuros. La paridad requiere además residual e interés corrido.</span></>}
+    </> : <section className="panel-card bond-no-result"><AlertTriangle size={20} /><strong>{inst.info ? 'Título sin cronograma verificado' : 'Falta información para calcular'}</strong><span>{analysis.error}</span></section>}
+
+    {histSymbols.length > 0 && <section className="panel-card bx-panel">
+      <div className="bond-panel-heading"><div><span className="eyebrow">EVOLUCIÓN HISTÓRICA</span><h3>{metricLabels[metric]} · {histSymbols.map((h) => h.id).join(', ')}</h3><p>Se recalcula día por día con el cronograma vigente a cada fecha (liquidación T+1 hábil, precio de cierre limpio de Data912). Las barras sin precio positivo se omiten.</p></div>
+        <div className="bx-filters">
+          <select value={metric} onChange={(e) => setMetric(e.target.value as Metric)}>{(Object.keys(metricLabels) as Metric[]).map((m) => <option key={m} value={m}>{metricLabels[m]}</option>)}</select>
+          <div className="bx-ranges">{ranges.map((r) => <button key={r.label} className={rangeMonths === r.months ? 'active' : ''} onClick={() => setRangeMonths(r.months)}>{r.label}</button>)}</div>
+          <button className="text-action" onClick={exportHistory}><Download size={14} /> CSV</button>
+        </div>
+      </div>
+      {histSeries.filter((s) => s.status === 'error').map((s) => <div key={s.id} className="bond-inline-message">No se pudo cargar el histórico de {s.symbol}: {s.message}</div>)}
+      {histSeries.some((s) => s.status === 'loading') && <div className="bond-inline-message">Cargando históricos de Data912…</div>}
+      {chartData.length > 0 ? <div className="bx-chart tall"><ResponsiveContainer width="100%" height="100%"><LineChart data={chartData} margin={{ top: 10, right: 20, bottom: 6, left: 4 }}>
+        <CartesianGrid stroke="#e9eef3" strokeDasharray="3 3" /><XAxis dataKey="date" tick={{ fontSize: 10 }} minTickGap={40} tickFormatter={(d) => fmtDate(String(d)).slice(0, 5) + '/' + String(d).slice(2, 4)} />
+        <YAxis tick={{ fontSize: 10 }} domain={['auto', 'auto']} tickFormatter={(v) => fmt(Number(v), 1)} /><Tooltip labelFormatter={(d) => fmtDate(String(d))} formatter={(v) => fmt(Number(v), 3)} /><Legend wrapperStyle={{ fontSize: 10 }} />
+        {histSymbols.map((h, k) => <Line key={h.id} type="monotone" dataKey={h.id} stroke={COLORS[k % COLORS.length]} dot={false} strokeWidth={h.id === selectedId ? 2.4 : 1.6} connectNulls />)}
+      </LineChart></ResponsiveContainer></div> : <div className="bond-empty-flows"><TrendingUp size={21} /><strong>Sin datos históricos para graficar</strong><span>Elegí un título en USD con cronograma verificado o ampliá el rango de fechas.</span></div>}
     </section>}
 
-    <div className="bond-method-note"><Info size={15} /><div><strong>Alcance y cautelas metodológicas</strong><p>El endpoint de bonos de Data912 aporta precios y puntas, pero no los términos de emisión ni los flujos contractuales. Por eso este módulo no inventa calendarios: los flujos se ingresan manualmente o se generan solo para el caso simplificado de un bono bullet con cupón constante. Para bonos CER, dollar-linked, amortizables, tasa variable o con períodos irregulares, cargá los pagos ya expresados en la unidad de valuación y verificá el ajuste del capital, el interés corrido y la base de días. La TIR es una tasa implícita bajo el supuesto de cobro íntegro de los flujos; no incorpora default, impuestos, comisiones, reinversión a otra tasa ni riesgo cambiario. El cupón corriente se calcula sobre precio limpio. No se calculan TIRs directamente desde un precio sin cronograma.</p></div>
-    </div>
+    <div className="bond-method-note"><Info size={15} /><div><strong>Alcance y cautelas</strong><p>Los cronogramas de Bonares, Globales, Bonares del Tesoro y BOPREAL provienen de prospectos, normas y comunicaciones oficiales y se reconciliaron con los pagos reales de enero y julio de 2026 (AL29, AL30, AL35, AE38, AL41 y GD46). Los títulos marcados “Parcial” o “Sin verificar” tienen datos que no pudieron confirmarse en fuente oficial (ver nota de cada título). Para letras, bonos CER, dólar linked, TAMAR y duales el pago final depende de índices futuros (inflación, tipo de cambio, TAMAR): la TIR es proyectada con el valor que ingreses. La TIR no incorpora default, impuestos, comisiones ni reinversión; no se modelan feriados ni fechas de corte ex-cupón; los cupones mensuales de los Bonares del Tesoro usan el último día hábil aproximado. No constituye asesoramiento de inversión.</p></div></div>
   </>;
 }
