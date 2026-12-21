@@ -356,8 +356,9 @@ export default function Dashboard() {
         {!compareSeries.length && !compareError && <div className="panel-card history-empty"><EmptyState icon={<ArrowLeftRight size={23} />} title="Armá una comparación" body="Ingresá dos o más tickers del mismo tipo de activo. El comparador admite hasta cinco series en simultáneo." /></div>}
       </>}
 
-      {section === 'bonds' && <BondAnalysis quotes={bonds} onRefresh={() => void loadMarkets()} />}
+     {section === 'bonds' && <BondAnalysis quotes={[...bonds, ...(liveData.arg_notes ?? [])]} onRefresh={() => void loadMarkets()} />}
 
+      
       {section === 'risk' && <>
         <SectionHeading eyebrow="ANÁLISIS EOD · VOLATILIDAD" title="Riesgo y opciones" description="Consultá métricas de volatilidad implícita e histórica, percentiles y una cadena de opciones cuando el proveedor tenga cobertura." />
         <section className="panel-card query-card"><div className="query-form risk-form"><label><span>SUBYACENTE · TICKER</span><input value={riskTicker} onChange={(e) => setRiskTicker(e.target.value.toUpperCase())} onKeyDown={(e) => { if (e.key === 'Enter') void runRisk(); }} placeholder="Ej. SPY" /></label><button className="primary-button" onClick={() => void runRisk()} disabled={riskLoading}>{riskLoading ? <LoaderCircle size={16} className="spin" /> : <Gauge size={16} />} Consultar riesgo</button></div><div className="query-hint"><CircleAlert size={14} /> Los endpoints EOD están documentados para activos con cobertura del proveedor; su disponibilidad puede variar según el símbolo consultado.</div></section>
