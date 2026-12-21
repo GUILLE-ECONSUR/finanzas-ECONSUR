@@ -42,6 +42,8 @@ export type Instrument = {
   schedule?: Schedule;
   /** Sin cronograma automático: el usuario carga el pago final por 100 VN. */
   manual?: { label: string };
+  /** Ajuste CER: la fecha de emisión (10 días hábiles antes) define el CER base. */
+  cer?: { issue?: string; issueSource: 'resolución' | 'a confirmar' };
   info?: boolean;                      // solo ficha, sin cálculo
   quoteSymbols: string[];              // símbolos candidatos en Data912 (primero el preferido)
   coupon: string;                      // descripción corta del cupón/rendimiento
@@ -135,8 +137,8 @@ for (const d of usdDefs) {
   const schedule: Schedule = { start: SEMI_START, ends: semiannual(SEMI_START, d.maturity, [1, 9], [7, 9]), steps: d.steps, amort: d.amort(), payRule: 'next', startResidual: 100 };
   const bonar = d.base === '38' ? 'AE38' : `AL${d.base}`;
   usdInstruments.push(
-    { id: bonar, name: `Bonar ${d.name}`, category: 'usd', currency: 'USD', law: 'Argentina', maturity: d.maturity, verification: 'verificado', schedule, quoteSymbols: [`${bonar}D`, `${bonar}C`], coupon: d.coupon, notes: d.notes, sources: [SEC, LEY] },
-    { id: `GD${d.base}`, name: `Global ${d.name}`, category: 'usd', currency: 'USD', law: 'Nueva York (no verificada textualmente)', maturity: d.maturity, verification: 'verificado', schedule, quoteSymbols: [`GD${d.base}D`, `GD${d.base}C`], coupon: d.coupon, sources: [SEC, LEY] },
+    { id: bonar, name: `Bonar ${d.name}`, category: 'usd', currency: 'USD', law: 'Argentina', maturity: d.maturity, verification: 'verificado', schedule, quoteSymbols: [`${bonar}D`, `${bonar}C`, bonar], coupon: d.coupon, notes: d.notes, sources: [SEC, LEY] },
+    { id: `GD${d.base}`, name: `Global ${d.name}`, category: 'usd', currency: 'USD', law: 'Nueva York (no verificada textualmente)', maturity: d.maturity, verification: 'verificado', schedule, quoteSymbols: [`GD${d.base}D`, `GD${d.base}C`, `GD${d.base}`], coupon: d.coupon, sources: [SEC, LEY] },
   );
 }
 usdInstruments.push({
@@ -146,7 +148,7 @@ usdInstruments.push({
     steps: [{ from: SEMI_START, ratePct: 4.125 }, { from: '2027-07-09', ratePct: 4.375 }, { from: '2028-07-09', ratePct: 5 }],
     amort: equalAmort(amortRange('2025-01-09', '2046-07-09')), payRule: 'next', startResidual: 100,
   },
-  quoteSymbols: ['GD46D', 'GD46C'], coupon: '4,125% → 4,375% (jul-2027) → 5% (jul-2028) · 44 cuotas desde ene-2025',
+  quoteSymbols: ['GD46D', 'GD46C', 'GD46'], coupon: '4,125% → 4,375% (jul-2027) → 5% (jul-2028) · 44 cuotas desde ene-2025',
   notes: 'Sin gemelo Bonar. El tramo 4,125% y las 44 cuotas se reconciliaron con los pagos de ene y jul 2026.',
   sources: [SEC, 'https://www.bancoprovincia.com.ar/CDN/Get/Anexo_Canje'],
 });
@@ -155,7 +157,7 @@ usdInstruments.push({
 const monthlyBond = (id: string, name: string, issue: string, maturity: string, verification: Verification, sources: string[], notes?: string, skipFirst = false): Instrument => ({
   id, name, category: 'usd-tesoro', currency: 'USD', law: 'Argentina', maturity, verification,
   schedule: { start: issue, ends: monthEnds(issue, maturity).slice(skipFirst ? 1 : 0), steps: [{ from: issue, ratePct: 6 }], amort: [], payRule: 'prev-eom', startResidual: 100 },
-  quoteSymbols: [`${id}D`, `${id}C`], coupon: '6% mensual vencido · bullet', notes, sources,
+  quoteSymbols: [`${id}D`, `${id}C`, id], coupon: '6% mensual vencido · bullet', notes, sources,
 });
 const treasuryUsd: Instrument[] = [
   monthlyBond('AO27', 'Bonar 2027 6%', '2026-02-27', '2027-10-29', 'verificado', ['https://www.argentina.gob.ar/normativa/nacional/norma-423406/texto'], 'Vence el 29-oct-2027. El último cupón se devenga hasta fin de mes nominal; fechas de pago aproximadas por feriados.', true),
@@ -233,14 +235,52 @@ const pesos: Instrument[] = [
   mk('TXMJ0', 'Dual CER/TAMAR jun-2030', 'dual', '2030-06-28', 'parcial', 'Paga el mayor entre CER y TAMAR + 3%', 'Pago final proyectado por 100 VN'),
 ];
 const infoOnly: Instrument[] = [
-  { id: 'TX28', name: 'Boncer 2,25% 2028', category: 'cer', currency: 'ARS', maturity: '2028-11-09', verification: 'parcial', info: true, quoteSymbols: ['TX28'], coupon: '2,25% sobre saldo CER · amortiza en cuotas semestrales (9-may / 9-nov) hasta 2028', notes: 'Cronograma amortizable según Rava/Docta; sin CER base verificado no se calcula la TIR real.', sources: ['https://www.rava.com/perfil/TX28'] },
-  { id: 'TX31', name: 'Boncer 2,50% 2031', category: 'cer', currency: 'ARS', maturity: '2031-11-30', verification: 'parcial', info: true, quoteSymbols: ['TX31'], coupon: '2,50% sobre saldo CER · 10 cuotas semestrales desde may-2027', notes: 'Fuentes secundarias (Docta y prensa).', sources: ['https://elyex.com/como-es-el-bono-tx31-que-usara-el-gobierno/'] },
   { id: 'DICP', name: 'Discount $ 2033', category: 'reest', currency: 'ARS', maturity: '2033-12-31', verification: 'parcial', info: true, quoteSymbols: ['DICP'], coupon: '5,83% sobre capital ajustado por CER', notes: 'Cronograma de amortización no verificado.', sources: ['https://www.sec.gov/Archives/edgar/data/914021/000090342310000252/roa-424b5_0428.htm'] },
   { id: 'PARP', name: 'Par $ 2038', category: 'reest', currency: 'ARS', maturity: '2038-12-31', verification: 'parcial', info: true, quoteSymbols: ['PARP'], coupon: '2,48% sobre capital ajustado por CER', notes: 'Frecuencia de cupón y amortización no verificadas.', sources: ['https://www.sec.gov/Archives/edgar/data/914021/000090342310000252/roa-424b5_0428.htm'] },
   { id: 'CUAP', name: 'Cuasipar $ 2045', category: 'reest', currency: 'ARS', maturity: '2045-12-31', verification: 'parcial', info: true, quoteSymbols: ['CUAP'], coupon: '3,31% sobre capital ajustado por CER', notes: 'Frecuencia de cupón y amortización no verificadas.', sources: ['https://www.sec.gov/Archives/edgar/data/914021/000090342310000252/roa-424b5_0428.htm'] },
 ];
 
-export const instruments: Instrument[] = [...usdInstruments, ...treasuryUsd, ...bopreal, ...pesos, ...infoOnly];
+
+/* ---------- CER amortizables: flujos en unidades CER (capital ajustado) ---------- */
+const cerAmort: Instrument[] = [
+  {
+    id: 'TX28', name: 'Boncer 2,25% 2028', category: 'cer', currency: 'ARS', maturity: '2028-11-09', verification: 'parcial',
+    cer: { issue: '2020-09-04', issueSource: 'resolución' },
+    schedule: { start: '2026-11-09', ends: ['2027-05-09', '2027-11-09', '2028-05-09', '2028-11-09'], steps: [{ from: '2026-11-09', ratePct: 2.25 }], amort: [], payRule: 'next', startResidual: 40 },
+    quoteSymbols: ['TX28'], coupon: '2,25% sobre capital ajustado por CER · 4 cuotas semestrales restantes del 10% (9-may / 9-nov)',
+    notes: 'Cronograma según Rava/Docta y emisión Ley 27.556 (4-sep-2020); residual 40% tras la cuota de nov-2026. Base 30/360. No se leyó el prospecto.',
+    sources: ['https://www.rava.com/perfil/TX28', 'https://www.boletinoficial.gob.ar/pdf/aviso/primera/258942/20220314'],
+  },
+  {
+    id: 'TX31', name: 'Boncer 2,50% 2031', category: 'cer', currency: 'ARS', maturity: '2031-11-30', verification: 'parcial',
+    cer: { issueSource: 'a confirmar' },
+    schedule: { start: '2026-11-30', ends: semiannual('2026-11-30', '2031-11-30', [5, 30], [11, 30]), steps: [{ from: '2026-11-30', ratePct: 2.5 }], amort: [], payRule: 'next', startResidual: 100 },
+    quoteSymbols: ['TX31'], coupon: '2,50% sobre capital ajustado por CER · 10 cuotas semestrales del 10% desde 30-may-2027',
+    notes: 'Fuentes secundarias (Docta y prensa). Ingresá la fecha de emisión para definir el CER base.',
+    sources: ['https://elyex.com/como-es-el-bono-tx31-que-usara-el-gobierno/'],
+  },
+];
+cerAmort[0].schedule!.amort = cerAmort[0].schedule!.ends.map((date) => ({ date, pct: 10 }));
+cerAmort[1].schedule!.amort = equalAmort(cerAmort[1].schedule!.ends);
+
+// Fechas de emisión (según Resoluciones Conjuntas) de los CER y duales: definen el CER base.
+const cerIssue: Record<string, string> = {
+  TZXY7: '2025-12-15', TZXS7: '2026-03-31', TZXM8: '2026-04-01', TZXS8: '2026-03-31', TZXM9: '2026-04-01',
+  TZXO7: '2026-06-30', TZXD8: '2026-06-30', TXMJ9: '2026-04-30', TXMJ8: '2026-05-15', TXMD8: '2026-06-12', TXMD9: '2026-06-12', TXMJ0: '2026-06-12',
+};
+for (const i of pesos) {
+  if (i.category === 'cer' || i.category === 'dual') i.cer = { issue: cerIssue[i.id], issueSource: cerIssue[i.id] ? 'resolución' : 'a confirmar' };
+}
+
+export const instruments: Instrument[] = [...usdInstruments, ...treasuryUsd, ...bopreal, ...pesos, ...cerAmort, ...infoOnly];
 export const instrumentById = (id: string) => instruments.find((i) => i.id === id);
 export const hasAutoSchedule = (i: Instrument) => Boolean(i.schedule);
 export const catalogAsOf = '2026-12-20';
+
+export type CurveGroup = 'Bonares' | 'Globales' | 'Bonares del Tesoro' | 'BOPREAL';
+export function curveGroup(i: Instrument): CurveGroup | null {
+  if (i.category === 'usd') return i.id.startsWith('GD') ? 'Globales' : 'Bonares';
+  if (i.category === 'usd-tesoro') return 'Bonares del Tesoro';
+  if (i.category === 'bopreal') return 'BOPREAL';
+  return null;
+}

@@ -42,6 +42,7 @@ export type BondResult = {
   currentYield: number | null;
   macaulayDuration: number;
   modifiedDuration: number;
+  wal: number;              // vida promedio ponderada por amortizaciones (años)
   convexity: number;
   dv01: number;
   valuedFlows: ValuedFlow[];
@@ -178,6 +179,8 @@ export function analyzeBond(input: BondAnalysisInput): { result: BondResult | nu
   const mac = withPv.reduce((s, x) => s + x.time * x.presentValue, 0) / pvSum;
   const mod = mac / (1 + y);
   const convexity = withPv.reduce((s, x) => s + x.time * (x.time + 1) * x.presentValue, 0) / (pvSum * (1 + y) ** 2);
+  const amortSum = withPv.reduce((s, x) => s + x.f.amortization, 0);
+  const wal = amortSum > 0 ? withPv.reduce((s, x) => s + x.time * x.f.amortization, 0) / amortSum : (withPv[withPv.length - 1]?.time ?? 0);
   const technical = input.residual + accrued;
   const basis = input.dayCount === '30/360' || input.dayCount === 'ACT/360' ? 360 : 365;
 
@@ -189,7 +192,7 @@ export function analyzeBond(input: BondAnalysisInput): { result: BondResult | nu
       parity: technical > 0 ? dirty / technical * 100 : Number.NaN,
       // Cupón corriente: cupón anual sobre capital residual / precio limpio.
       currentYield: input.currentRatePct > 0 ? input.currentRatePct / 100 * input.residual / input.cleanPrice * 100 : null,
-      macaulayDuration: mac, modifiedDuration: mod, convexity,
+      macaulayDuration: mac, modifiedDuration: mod, wal, convexity,
       dv01: pvSum * mod * 0.0001,
       valuedFlows: withPv.map((x) => ({
         ...x.f, days: Math.round(x.time * basis), yearFraction: x.time, total: x.total,
