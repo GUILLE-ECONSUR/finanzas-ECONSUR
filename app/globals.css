@@ -73,3 +73,39 @@
 @media(max-width:1200px){.bond-workspace-grid{grid-template-columns:1fr}.bond-results-grid{grid-template-columns:1fr}.bond-metrics-grid{grid-template-columns:repeat(3,minmax(0,1fr))}.bond-live-quote{grid-template-columns:repeat(4,minmax(70px,1fr))}.bond-quote-actions{grid-column:1/-1;justify-content:flex-start}}
 @media(max-width:900px){.bond-form-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.bond-live-quote{grid-template-columns:repeat(2,minmax(0,1fr))}.bond-metrics-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:680px){.bond-quote-panel,.bond-input-panel,.bond-builder-panel,.bond-flows-panel,.bond-sensitivity-panel,.bond-summary-panel,.bond-pv-panel{padding:14px 11px}.bond-form-grid,.bond-input-grid,.bond-builder-grid{grid-template-columns:1fr}.bond-live-quote{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.bond-quote-actions{grid-column:1/-1;justify-content:flex-start}.bond-panel-heading{align-items:flex-start;flex-direction:column}.bond-flows-panel .bond-panel-heading{align-items:flex-start}.bond-flow-actions{width:100%}.bond-table-foot{align-items:flex-start;flex-direction:column}.bond-results-heading{align-items:flex-start;flex-direction:column}.bond-metrics-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.bond-metric{padding:11px}.bond-metric strong{font-size:17px}.bond-metric small{min-height:30px}.bond-results-grid{grid-template-columns:1fr}.bond-cell-input{width:102px}.bond-cell-input.date{width:128px}}
+
+
+
+/* ===== Análisis de bonos · rediseño (prefijo bx-) ===== */
+.bx-panel{padding:18px 19px;margin-bottom:14px;min-width:0}
+.bx-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:11px}
+.bx-grid label{display:flex;flex-direction:column;gap:6px;min-width:0}
+.bx-grid label>span,.bx-quote>span{font-size:8px;font-weight:700;letter-spacing:.7px;color:#8795a5}
+.bx-grid input,.bx-grid select{width:100%;height:36px;border:1px solid #e3e9ef;border-radius:7px;padding:0 10px;font-size:11px;background:#fff;color:#33485e}
+.bx-quote{display:flex;flex-direction:column;gap:4px;background:#f8fafc;border:1px solid #edf1f5;border-radius:8px;padding:8px 11px;min-width:0}
+.bx-quote strong{font:700 15px var(--display);color:#3a526b;font-variant-numeric:tabular-nums}
+.bx-quote small{font-size:8px;color:#9aa6b4;line-height:1.4}
+.bx-filters{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+.bx-filters select,.bx-search{height:32px;border:1px solid #e3e9ef;border-radius:7px;background:#fff;font-size:10px;color:#33485e;padding:0 8px}
+.bx-search{display:flex;align-items:center;gap:6px;color:#8795a5}
+.bx-search input{border:0;outline:0;background:transparent;font-size:10px;width:140px}
+.bx-ranges{display:flex;gap:3px}
+.bx-ranges button{border:1px solid #e3e9ef;background:#fff;border-radius:6px;font-size:9px;font-weight:700;color:#6d8195;padding:7px 9px;cursor:pointer}
+.bx-ranges button.active{background:#2878bd;border-color:#2878bd;color:#fff}
+.bx-table-wrap{max-height:430px;overflow:auto}
+.bx-table th{position:sticky;top:0;background:#fff;z-index:1}
+.bx-row{cursor:pointer}
+.bx-row:hover{background:#f5f9fd}
+.bx-row.selected{background:#eaf3fb}
+.bx-coupon{min-width:230px;max-width:300px;white-space:normal;font-size:9px;color:#7b8a9b;line-height:1.4}
+.bx-table td,.bx-table th{white-space:nowrap}
+.bx-table td.bx-coupon{white-space:normal}
+.bx-na{color:#c0c9d3}
+.bx-badge{display:inline-block;font-size:8px;font-weight:700;border-radius:5px;padding:3px 7px;white-space:nowrap}
+.bx-badge.verificado{background:#e4f5ef;color:#127a65}
+.bx-badge.parcial{background:#fbf0de;color:#9a6a22}
+.bx-badge.no-verificado{background:#fbe7e9;color:#b04652}
+.bx-chart{width:100%;height:240px}
+.bx-chart.tall{height:340px}
+@media(max-width:900px){.bx-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:680px){.bx-panel{padding:14px 11px}.bx-grid{grid-template-columns:1fr}.bx-filters{justify-content:flex-start}}
