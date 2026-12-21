@@ -109,3 +109,17 @@
 .bx-chart.tall{height:340px}
 @media(max-width:900px){.bx-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:680px){.bx-panel{padding:14px 11px}.bx-grid{grid-template-columns:1fr}.bx-filters{justify-content:flex-start}}
+
+
+.bx-grid.four{grid-template-columns:repeat(4,minmax(0,1fr))}
+.bx-span2{grid-column:span 2}
+.bx-textarea{width:100%;border:1px solid #e3e9ef;border-radius:7px;padding:8px 10px;font:11px ui-monospace,monospace;color:#33485e;resize:vertical}
+.bx-stack{display:flex;flex-direction:column;gap:11px}
+.bx-stack label{display:flex;flex-direction:column;gap:6px}
+.bx-stack label>span{font-size:8px;font-weight:700;letter-spacing:.7px;color:#8795a5}
+.bx-stack input{height:36px;border:1px solid #e3e9ef;border-radius:7px;padding:0 10px;font-size:11px}
+.bx-check{display:flex;align-items:center;gap:5px;font-size:10px;color:#5d7187}
+.bx-real{font-size:8px;color:#159a80;font-weight:700}
+.bond-inline-message.bx-warn{background:#fdf3f3;border-color:#f3dede;color:#a65560}
+@media(max-width:900px){.bx-grid.four{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:680px){.bx-grid.four{grid-template-columns:1fr}.bx-span2{grid-column:auto}}
