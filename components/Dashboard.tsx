@@ -1,11 +1,12 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import {
   Activity, ArrowLeftRight, CalendarRange, ChevronRight, CircleAlert, Clock3,
   Download, ExternalLink, FileDown, Gauge, Landmark, LineChart as LineChartIcon,
   LoaderCircle, Menu, RefreshCw, Search, ShieldCheck, SlidersHorizontal, Sparkles,
   Table2, TrendingDown, TrendingUp, Wallet, X,
+  PanelLeftClose, PanelLeftOpen,
 } from 'lucide-react';
 import {
   Area, AreaChart, CartesianGrid, Line, LineChart, ReferenceLine,
@@ -91,9 +92,19 @@ function SectionHeading({ eyebrow, title, description, action }: { eyebrow: stri
   return <div className="section-heading"><div><div className="eyebrow">{eyebrow}</div><h2>{title}</h2><p>{description}</p></div>{action}</div>;
 }
 
+const SIDEBAR_KEY = 'finanzas-ar:sidebar-collapsed';
+const sidebarListeners = new Set<() => void>();
+function subscribeSidebar(cb: () => void) { sidebarListeners.add(cb); return () => { sidebarListeners.delete(cb); }; }
+function readSidebarCollapsed(): boolean { try { return window.localStorage.getItem(SIDEBAR_KEY) === '1'; } catch { return false; } }
+function writeSidebarCollapsed(value: boolean) {
+  try { window.localStorage.setItem(SIDEBAR_KEY, value ? '1' : '0'); } catch { /* almacenamiento no disponible */ }
+  sidebarListeners.forEach((cb) => cb());
+}
+
 export default function Dashboard() {
   const [section, setSection] = useState<Section>('overview');
   const [mobileNav, setMobileNav] = useState(false);
+  const sidebarCollapsed = useSyncExternalStore(subscribeSidebar, readSidebarCollapsed, () => false);
   const [refreshMs, setRefreshMs] = useState(DEFAULT_REFRESH);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [liveData, setLiveData] = useState<Record<string, Row[]>>({});
@@ -259,9 +270,10 @@ export default function Dashboard() {
     { id: 'bonds', label: 'Análisis de bonos', icon: <Landmark size={17} /> },
     { id: 'risk', label: 'Riesgo EOD', icon: <ShieldCheck size={17} /> },
   ];
+  const toggleSidebar = () => writeSidebarCollapsed(!sidebarCollapsed);
   const navigate = (next: Section) => { setSection(next); setMobileNav(false); };
 
-  return <div className="app-shell">
+  return <div className={`app-shell ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
     <aside className={`sidebar ${mobileNav ? 'open' : ''}`}>
       <div className="brand-lockup"><div className="brand-mark"><span>E</span></div><div><strong>ECONSUR</strong><small>OBSERVATORIO ECONÓMICO</small></div></div>
       <div className="product-lockup"><span>PLATAFORMA DE ANÁLISIS</span><strong>FINANZAS AR</strong><small>Mercado financiero argentino</small></div>
@@ -275,6 +287,7 @@ export default function Dashboard() {
     <main className="main-content">
       <header className="topbar">
         <button className="mobile-menu" onClick={() => setMobileNav(!mobileNav)} aria-label="Abrir menú">{mobileNav ? <X size={19} /> : <Menu size={19} />}</button>
+        <button className="icon-button sidebar-toggle" onClick={toggleSidebar} aria-label={sidebarCollapsed ? 'Mostrar menú lateral' : 'Ocultar menú lateral'} title={sidebarCollapsed ? 'Mostrar menú lateral' : 'Ocultar menú lateral'}>{sidebarCollapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}</button>
         <div className="breadcrumb">ECONSUR <span>/</span> FINANZAS AR <span>/</span> <b>{navItems.find((x) => x.id === section)?.label}</b></div>
         <div className="top-actions">
           <span className="connection-status"><span className="status-dot" /> API DATA912</span>
@@ -356,9 +369,8 @@ export default function Dashboard() {
         {!compareSeries.length && !compareError && <div className="panel-card history-empty"><EmptyState icon={<ArrowLeftRight size={23} />} title="Armá una comparación" body="Ingresá dos o más tickers del mismo tipo de activo. El comparador admite hasta cinco series en simultáneo." /></div>}
       </>}
 
-     {section === 'bonds' && <BondAnalysis quotes={[...bonds, ...(liveData.arg_notes ?? [])]} onRefresh={() => void loadMarkets()} />}
+      {section === 'bonds' && <BondAnalysis quotes={[...bonds, ...(liveData.arg_notes ?? [])]} onRefresh={() => void loadMarkets()} />}
 
-      
       {section === 'risk' && <>
         <SectionHeading eyebrow="ANÁLISIS EOD · VOLATILIDAD" title="Riesgo y opciones" description="Consultá métricas de volatilidad implícita e histórica, percentiles y una cadena de opciones cuando el proveedor tenga cobertura." />
         <section className="panel-card query-card"><div className="query-form risk-form"><label><span>SUBYACENTE · TICKER</span><input value={riskTicker} onChange={(e) => setRiskTicker(e.target.value.toUpperCase())} onKeyDown={(e) => { if (e.key === 'Enter') void runRisk(); }} placeholder="Ej. SPY" /></label><button className="primary-button" onClick={() => void runRisk()} disabled={riskLoading}>{riskLoading ? <LoaderCircle size={16} className="spin" /> : <Gauge size={16} />} Consultar riesgo</button></div><div className="query-hint"><CircleAlert size={14} /> Los endpoints EOD están documentados para activos con cobertura del proveedor; su disponibilidad puede variar según el símbolo consultado.</div></section>

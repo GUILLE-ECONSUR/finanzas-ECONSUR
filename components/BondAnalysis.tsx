@@ -11,14 +11,14 @@ import {
   type BondResult, type DayCountConvention, type Flow,
 } from '@/lib/fixed-income';
 import {
-  buildPeriods, catalogAsOf, categoryLabels, curveGroup, instrumentById, instruments, type Category, type CurveGroup, type Instrument,
+  bondTabs, buildPeriods, catalogAsOf, categoryLabels, curveGroup, instrumentById, instruments, type BondTabId, type Category, type CurveGroup, type Instrument,
 } from '@/lib/bond-catalog';
 import { cerLegPayoff, makeCerModel, valueCerBond, type CerModel, type CerPoint } from '@/lib/cer';
 
 type Row = Record<string, unknown>;
 type PriceField = 'c' | 'px_bid' | 'px_ask' | 'manual';
 type Metric = 'ytm' | 'price' | 'parity' | 'duration';
-type CurveType = 'ytm-dur' | 'ytm-mat' | 'ytm-wal' | 'parity-ytm' | 'spread' | 'hist' | 'real-cer';
+type CurveType = 'ytm-dur' | 'ytm-mat' | 'ytm-wal' | 'parity-ytm' | 'spread' | 'hist' | 'real-cer' | 'be-cer' | 'tem-mat';
 type HistState = { status: 'ok' | 'error'; bars: Bar[]; message?: string };
 type CerState = { status: 'loading' | 'ok' | 'error'; points: CerPoint[]; descripcion?: string; idVariable?: number; message?: string };
 type Val = { result: BondResult | null; real: BondResult | null; flows: Flow[]; error: string | null; coef?: number | null; base?: number | null; payoffCerLeg?: number | null };
@@ -34,6 +34,17 @@ const curveLabels: Record<CurveType, string> = {
   spread: 'Spread ley local vs. Nueva York (Bonar − Global)',
   hist: 'Evolución de la curva en el tiempo',
   'real-cer': 'Curva real CER (TIR real vs. plazo)',
+  'be-cer': 'Inflación breakeven (curva LECAP vs. curva real CER)',
+  'tem-mat': 'TEM implícita vs. plazo al vencimiento',
+};
+const tabCurves: Record<BondTabId, CurveType[]> = {
+  hd: ['ytm-dur', 'ytm-mat', 'ytm-wal', 'parity-ytm', 'spread', 'hist'],
+  cer: ['real-cer', 'be-cer', 'ytm-mat'],
+  dl: ['ytm-mat'],
+  lecap: ['ytm-mat', 'tem-mat'],
+  tamar: ['ytm-mat', 'tem-mat'],
+  dual: ['ytm-mat'],
+  reest: [],
 };
 const ranges = [{ label: '3M', months: 3 }, { label: '6M', months: 6 }, { label: '1A', months: 12 }, { label: '2A', months: 24 }, { label: 'Todo', months: 0 }];
 const histOffsets = [{ label: 'Último dato', months: 0 }, { label: 'Hace 1 mes', months: 1 }, { label: 'Hace 3 meses', months: 3 }, { label: 'Hace 6 meses', months: 6 }, { label: 'Hace 12 meses', months: 12 }];
@@ -90,8 +101,26 @@ function fitQuadratic(pts: { x: number; y: number }[]): { x: number; y: number }
   return Array.from({ length: 41 }, (_, k) => { const x = lo + (hi - lo) * k / 40; return { x, y: a + b * x + c * x * x }; });
 }
 
+const days360 = (a: string, b: string) => Math.round((yearFraction(a, b, '30/360') ?? 0) * 360);
+/** Pago final contractual por 100 VN: LECAP/BONCAP (TEM de emisión) y TAMAR (con TAMAR proyectada). */
+function contractPayoff(inst: Instrument, tamarTna: number | undefined): number | null {
+  if (inst.fixedRate) return 100 * (1 + inst.fixedRate.tem / 100) ** (days360(inst.fixedRate.issue, inst.maturity) / 30);
+  if (inst.tamar && tamarTna !== undefined && Number.isFinite(tamarTna)) {
+    const tem = (tamarTna + inst.tamar.margin) / 100 * 30 / 365;
+    return 100 * (1 + tem) ** (days360(inst.tamar.issue, inst.maturity) / 30);
+  }
+  return null;
+}
+/** Interpolación lineal (extremos fijos) de una curva ordenada por x. */
+function interp(pts: { x: number; y: number }[], x: number): number | null {
+  if (pts.length < 2) return null;
+  if (x <= pts[0].x) return pts[0].y;
+  for (let k = 1; k < pts.length; k += 1) if (x <= pts[k].x) { const a = pts[k - 1], b = pts[k]; return a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x || 1); }
+  return pts[pts.length - 1].y;
+}
+
 /** Valuación unificada de un título del catálogo a un precio limpio. */
-function valueInst(inst: Instrument, price: number | null, settlement: string, dayCount: DayCountConvention, cer: CerModel | null, extra: { payoff?: number; issue?: string }): Val {
+function valueInst(inst: Instrument, price: number | null, settlement: string, dayCount: DayCountConvention, cer: CerModel | null, extra: { payoff?: number; issue?: string; tamarTna?: number; dlPayoff?: number }): Val {
   const none = { result: null, real: null, flows: [] as Flow[] };
   if (inst.info) return { ...none, error: 'Este título no tiene un cronograma verificado: se muestra solo la ficha.' };
   if (price === null || price <= 0) return { ...none, error: 'No hay precio: elegí una cotización de Data912 o ingresá un precio manual.' };
@@ -105,8 +134,9 @@ function valueInst(inst: Instrument, price: number | null, settlement: string, d
     const { result, error } = valueFromPeriods(buildPeriods(inst), settlement, price, dayCount);
     return { result, real: null, error, flows: buildPeriods(inst).filter((p) => p.pay > settlement).map((p) => ({ date: p.pay, coupon: p.coupon, amortization: p.amortization })) };
   }
-  const p = extra.payoff ?? NaN;
-  if (!Number.isFinite(p) || p <= 0) return { ...none, error: 'Ingresá el pago final proyectado por 100 VN para calcular la TIR.' };
+  const typed = extra.payoff !== undefined && Number.isFinite(extra.payoff) && extra.payoff > 0 ? extra.payoff : null;
+  const p = typed ?? contractPayoff(inst, extra.tamarTna) ?? (extra.dlPayoff && extra.dlPayoff > 0 ? extra.dlPayoff : NaN);
+  if (!Number.isFinite(p) || p <= 0) return { ...none, error: inst.tamar ? 'Ingresá la TAMAR proyectada (TNA) o el pago final proyectado por 100 VN para calcular la TIR.' : inst.category === 'dl' ? 'Ingresá el pago final proyectado o el A3500 base y el esperado al vencimiento.' : 'Ingresá el pago final proyectado por 100 VN para calcular la TIR.' };
   const flows: Flow[] = [{ date: inst.maturity, coupon: 0, amortization: p }];
   const { result, error } = analyzeBond({ settlementDate: settlement, cleanPrice: price, accruedInterest: 0, residual: 100, currentRatePct: 0, dayCount, flows });
   return { result, real: null, flows, error };
@@ -136,7 +166,13 @@ export default function BondAnalysis({ quotes, onRefresh }: { quotes: Row[]; onR
   const [quoteSymbol, setQuoteSymbol] = useState('');
   const [manualPrice, setManualPrice] = useState('');
   const [fxInput, setFxInput] = useState('');
-  const [payoff, setPayoff] = useState('');
+  const [payoffs, setPayoffs] = useState<Record<string, string>>({});
+  const [tab, setTab] = useState<BondTabId>('hd');
+  const [tamarInput, setTamarInput] = useState('');
+  const [dlSpot, setDlSpot] = useState('');
+  const [dlFxExp, setDlFxExp] = useState('');
+  const [dlBase, setDlBase] = useState<Record<string, string>>({});
+  const [refTea, setRefTea] = useState('');
   const [issueOverride, setIssueOverride] = useState<Record<string, string>>({});
   const [customFlows, setCustomFlows] = useState('');
   const [customAccrued, setCustomAccrued] = useState('0');
@@ -152,9 +188,15 @@ export default function BondAnalysis({ quotes, onRefresh }: { quotes: Row[]; onR
   const requested = useRef<Set<string>>(new Set());
   const [cerState, setCerState] = useState<CerState>({ status: 'loading', points: [] });
   const [inflation, setInflation] = useState('');
-  const [curveType, setCurveType] = useState<CurveType>('ytm-dur');
+  const [curveSel, setCurveSel] = useState<CurveType>('ytm-dur');
   const [curveFit, setCurveFit] = useState(true);
   const [histGroup, setHistGroup] = useState<'Globales' | 'Bonares'>('Globales');
+
+  const tabDef = bondTabs.find((t) => t.id === tab) ?? bondTabs[0];
+  const tabCats = tabDef.categories;
+  const curveOptions = tabCurves[tab];
+  const curveType: CurveType = curveOptions.includes(curveSel) ? curveSel : curveOptions[0] ?? 'ytm-mat';
+  const tamarNum = tamarInput.trim() === '' ? undefined : Number(tamarInput.replace(',', '.'));
 
   /* ---------- CER del BCRA ---------- */
   useEffect(() => {
@@ -201,7 +243,13 @@ export default function BondAnalysis({ quotes, onRefresh }: { quotes: Row[]; onR
   if (isCustom && priceField !== 'manual') price = quotePrice(quote, priceField);
 
   const issue = issueOverride[inst.id] ?? inst.cer?.issue ?? '';
+  const payoff = payoffs[inst.id] ?? '';
+  const setPayoff = (v: string) => setPayoffs((o) => ({ ...o, [inst.id]: v }));
   const payoffNum = Number(payoff.replace(',', '.'));
+  const dlBaseNum = Number((dlBase[inst.id] ?? '').replace(',', '.'));
+  const dlFxExpNum = Number(dlFxExp.replace(',', '.'));
+  const dlSpotNum = Number(dlSpot.replace(',', '.'));
+  const dlPayoff = inst.category === 'dl' && dlBaseNum > 0 && dlFxExpNum > 0 ? 100 * dlFxExpNum / dlBaseNum : undefined;
 
   let analysis: Val;
   if (isCustom) {
@@ -213,7 +261,7 @@ export default function BondAnalysis({ quotes, onRefresh }: { quotes: Row[]; onR
       const { result, error } = analyzeBond({ settlementDate, cleanPrice: price, accruedInterest: Number(customAccrued.replace(',', '.')) || 0, residual: Number(customResidual.replace(',', '.')) || 100, currentRatePct: 0, dayCount, flows: parsed.flows });
       analysis = { result, real: null, flows: parsed.flows, error };
     }
-  } else analysis = valueInst(inst, price, settlementDate, dayCount, cer, { payoff: payoffNum, issue });
+  } else analysis = valueInst(inst, price, settlementDate, dayCount, cer, { payoff: payoffNum, issue, tamarTna: tamarNum, dlPayoff });
   const result = analysis.result;
   const sensitivity = result ? [200, 100, 50, 25, -25, -50, -100, -200].map((bps) => {
     const y = result.yield + bps / 10_000;
@@ -227,16 +275,18 @@ export default function BondAnalysis({ quotes, onRefresh }: { quotes: Row[]; onR
   const rowVals = useMemo(() => {
     const map = new Map<string, { price: number; val: Val; symbol: string }>();
     for (const i of instruments) {
-      if (i.info || (!i.schedule && i.category !== 'cer')) continue;
+      const typedPayoff = Number((payoffs[i.id] ?? '').replace(',', '.'));
+      const calculable = i.schedule || i.category === 'cer' || i.fixedRate || (i.tamar && tamarNum !== undefined) || typedPayoff > 0;
+      if (i.info || !calculable) continue;
       const sym = i.quoteSymbols.find((s) => quoteMap.has(s.toUpperCase()) && !(s === i.id && i.currency === 'USD'));
       const p = sym ? quotePrice(quoteMap.get(sym.toUpperCase()), priceField === 'manual' ? 'c' : priceField) : null;
       if (!sym || !p) continue;
-      map.set(i.id, { price: p, symbol: sym, val: valueInst(i, p, settlementDate, dayCount, cer, {}) });
+      map.set(i.id, { price: p, symbol: sym, val: valueInst(i, p, settlementDate, dayCount, cer, { payoff: typedPayoff, tamarTna: tamarNum }) });
     }
     return map;
-  }, [quoteMap, priceField, settlementDate, dayCount, cer]);
+  }, [quoteMap, priceField, settlementDate, dayCount, cer, payoffs, tamarNum]);
 
-  const listed = instruments.filter((i) => (category === 'all' || i.category === category)
+  const listed = instruments.filter((i) => tabCats.includes(i.category) && (category === 'all' || i.category === category)
     && (!search.trim() || `${i.id} ${i.name}`.toLowerCase().includes(search.trim().toLowerCase())));
 
   /* ---------- históricos ---------- */
@@ -276,9 +326,17 @@ export default function BondAnalysis({ quotes, onRefresh }: { quotes: Row[]; onR
       const i = instrumentById(id);
       const h = hist[symbolFor(id)];
       if (!i || h?.status !== 'ok') continue;
+      const fixedPay = contractPayoff(i, undefined);
       const rows = i.schedule && !i.cer
         ? historicalIndicators(buildPeriods(i), h.bars, dayCount)
-        : h.bars.filter((b) => b.date && num(b.c) && Number(b.c) > 0).map((b) => ({ date: String(b.date).slice(0, 10), price: Number(b.c), ytm: null, parity: null, duration: null, dirty: null }));
+        : fixedPay !== null
+          ? h.bars.filter((b) => b.date && num(b.c) && Number(b.c) > 0).map((b) => {
+            const date = String(b.date).slice(0, 10);
+            const d = yearFraction(date, i.maturity, 'ACT/365');
+            const price = Number(b.c);
+            return { date, price, ytm: d && d > 0.01 ? ((fixedPay / price) ** (1 / d) - 1) * 100 : null, parity: null, duration: null, dirty: null };
+          })
+          : h.bars.filter((b) => b.date && num(b.c) && Number(b.c) > 0).map((b) => ({ date: String(b.date).slice(0, 10), price: Number(b.c), ytm: null, parity: null, duration: null, dirty: null }));
       out.set(id, rows);
     }
     return out;
@@ -290,32 +348,48 @@ export default function BondAnalysis({ quotes, onRefresh }: { quotes: Row[]; onR
     const cutoff = rangeMonths ? shiftMonths(today(), rangeMonths) : '';
     return { id, symbol: symbolFor(id), status: h?.status ?? 'loading', message: h?.message, rows: (indicators.get(id) ?? []).filter((r) => r.date >= cutoff) };
   });
+  const pickMetric = (r: { ytm: number | null; price: number; parity: number | null; duration: number | null }, m: Metric) => m === 'ytm' ? r.ytm : m === 'price' ? r.price : m === 'parity' ? r.parity : r.duration;
+  const effMetric: Metric = histSeries.some((s) => s.rows.some((r) => pickMetric(r, metric) !== null)) || histSeries.every((s) => s.status !== 'ok') ? metric : 'price';
   const chartData = useMemo(() => {
     const map = new Map<string, Record<string, number | string | null>>();
     for (const s of histSeries) for (const r of s.rows) {
       const row = map.get(r.date) ?? { date: r.date };
-      row[s.id] = metric === 'ytm' ? r.ytm : metric === 'price' ? r.price : metric === 'parity' ? r.parity : r.duration;
+      row[s.id] = effMetric === 'ytm' ? r.ytm : effMetric === 'price' ? r.price : effMetric === 'parity' ? r.parity : r.duration;
       map.set(r.date, row);
     }
     return Array.from(map.values()).sort((a, b) => String(a.date).localeCompare(String(b.date)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [indicators, metric, rangeMonths, mainKey]);
+  }, [indicators, effMetric, rangeMonths, mainKey]);
 
   /* ---------- curvas ---------- */
   const curvePoints = useMemo(() => {
-    const pts: { id: string; group: CurveGroup; x: number; y: number }[] = [];
+    const pts: { id: string; group: string; x: number; y: number }[] = [];
     for (const [id, rv] of rowVals) {
       const i = instrumentById(id)!;
-      const g = curveGroup(i);
+      if (!tabCats.includes(i.category)) continue;
+      const g = tab === 'hd' ? curveGroup(i) : categoryLabels[i.category];
       const r = rv.val.result;
       if (!g || !r) continue;
       const years = yearFraction(settlementDate, i.maturity, 'ACT/365') ?? 0;
-      const x = curveType === 'ytm-dur' ? r.modifiedDuration : curveType === 'ytm-mat' ? years : curveType === 'ytm-wal' ? r.wal : r.yield * 100;
-      const y = curveType === 'parity-ytm' ? r.parity : r.yield * 100;
+      const x = curveType === 'ytm-dur' ? r.modifiedDuration : curveType === 'ytm-wal' ? r.wal : curveType === 'parity-ytm' ? r.yield * 100 : years;
+      const y = curveType === 'parity-ytm' ? r.parity : curveType === 'tem-mat' ? ((1 + r.yield) ** (1 / 12) - 1) * 100 : r.yield * 100;
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
       pts.push({ id, group: g, x, y });
     }
     return pts;
-  }, [rowVals, curveType, settlementDate]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rowVals, curveType, settlementDate, tab]);
+  /** Curva LECAP (TIR vs. plazo) para interpolar la tasa fija en pesos de referencia. */
+  const lecapCurve = useMemo(() => {
+    const pts: { x: number; y: number }[] = [];
+    for (const [id, rv] of rowVals) {
+      const i = instrumentById(id)!;
+      if (i.category !== 'lecap' || !i.fixedRate || !rv.val.result) continue;
+      const x = yearFraction(settlementDate, i.maturity, 'ACT/365') ?? 0;
+      if (x > 0.02) pts.push({ x, y: rv.val.result.yield * 100 });
+    }
+    return pts.sort((a, b) => a.x - b.x);
+  }, [rowVals, settlementDate]);
   const realCerPoints = useMemo(() => {
     const pts: { id: string; x: number; y: number }[] = [];
     for (const [id, rv] of rowVals) {
@@ -325,6 +399,7 @@ export default function BondAnalysis({ quotes, onRefresh }: { quotes: Row[]; onR
     }
     return pts.sort((a, b) => a.x - b.x);
   }, [rowVals, settlementDate]);
+  const beCerPoints = realCerPoints.flatMap((p) => { const l = interp(lecapCurve, p.x); return l === null ? [] : [{ id: p.id, x: p.x, y: ((1 + l / 100) / (1 + p.y / 100) - 1) * 100 }]; });
   const spreadRows = useMemo(() => ['29', '30', '35', '38', '41'].flatMap((b) => {
     const al = rowVals.get(b === '38' ? 'AE38' : `AL${b}`)?.val.result;
     const gd = rowVals.get(`GD${b}`)?.val.result;
@@ -341,10 +416,17 @@ export default function BondAnalysis({ quotes, onRefresh }: { quotes: Row[]; onR
     return { label: o.label, pts };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [indicators, groupKey]);
-  const fit = useMemo(() => (curveFit && curveType !== 'spread' && curveType !== 'hist' && curveType !== 'real-cer' ? fitQuadratic(curvePoints) : []), [curveFit, curveType, curvePoints]);
-  const xLabel: Record<CurveType, string> = { 'ytm-dur': 'Duration modificada (años)', 'ytm-mat': 'Plazo al vencimiento (años)', 'ytm-wal': 'Vida promedio (años)', 'parity-ytm': 'TIR (%)', spread: '', hist: 'Duration modificada (años)', 'real-cer': 'Plazo al vencimiento (años)' };
-  const yLabel = curveType === 'parity-ytm' ? 'Paridad (%)' : curveType === 'real-cer' ? 'TIR real (% sobre CER)' : 'TIR (% efectiva anual)';
+  const fit = useMemo(() => (curveFit && curveType !== 'spread' && curveType !== 'hist' && curveType !== 'real-cer' && curveType !== 'be-cer' ? fitQuadratic(curvePoints) : []), [curveFit, curveType, curvePoints]);
+  const xLabel: Record<CurveType, string> = { 'ytm-dur': 'Duration modificada (años)', 'ytm-mat': 'Plazo al vencimiento (años)', 'ytm-wal': 'Vida promedio (años)', 'parity-ytm': 'TIR (%)', spread: '', hist: 'Duration modificada (años)', 'real-cer': 'Plazo al vencimiento (años)', 'be-cer': 'Plazo al vencimiento (años)', 'tem-mat': 'Plazo al vencimiento (años)' };
+  const yLabel = curveType === 'parity-ytm' ? 'Paridad (%)' : curveType === 'real-cer' ? 'TIR real (% sobre CER)' : curveType === 'be-cer' ? 'Inflación breakeven (% anual)' : curveType === 'tem-mat' ? 'TEM implícita (%)' : 'TIR (% efectiva anual)';
 
+  const switchTab = (id: BondTabId) => {
+    const def = bondTabs.find((t) => t.id === id) ?? bondTabs[0];
+    const inTab = instruments.filter((i) => def.categories.includes(i.category));
+    const withQuote = inTab.find((i) => !i.info && i.quoteSymbols.some((q) => quoteMap.has(q.toUpperCase())));
+    setTab(id); setCategory('all'); setCompare([]); setSearch('');
+    setSelectedId((withQuote ?? inTab.find((i) => !i.info) ?? inTab[0]).id);
+  };
   const toggleCompare = (id: string) => setCompare((c) => c.includes(id) ? c.filter((x) => x !== id) : c.length >= 4 ? c : [...c, id]);
   const exportFlows = () => {
     if (!result) return;
@@ -353,14 +435,19 @@ export default function BondAnalysis({ quotes, onRefresh }: { quotes: Row[]; onR
   const exportHistory = () => csvDownload('bonos-historico-tir.csv', histSeries.flatMap((s) => s.rows.map((r) => ({ ticker: s.id, simbolo: s.symbol, fecha: r.date, precio_limpio: r.price, precio_sucio: r.dirty, tir_efectiva_anual_pct: r.ytm, paridad_pct: r.parity, duration_modificada: r.duration }))));
   const exportCurve = () => csvDownload('curva-bonos.csv', rowVals.size ? Array.from(rowVals.entries()).map(([id, rv]) => ({ ticker: id, simbolo: rv.symbol, precio: rv.price, tir_pct: rv.val.result ? rv.val.result.yield * 100 : '', tir_real_pct: rv.val.real ? rv.val.real.yield * 100 : '', duration_mod: rv.val.result?.modifiedDuration ?? '', wal: rv.val.result?.wal ?? '', paridad_pct: rv.val.result?.parity ?? '' })) : []);
 
-  const grouped = (Object.keys(categoryLabels) as Category[]).map((c) => ({ c, items: instruments.filter((i) => i.category === c) })).filter((g) => g.items.length);
+  const grouped = (Object.keys(categoryLabels) as Category[]).filter((c) => tabCats.includes(c)).map((c) => ({ c, items: instruments.filter((i) => i.category === c) })).filter((g) => g.items.length);
   const groupsPresent = Array.from(new Set(curvePoints.map((p) => p.group)));
 
   return <>
     <div className="section-heading">
-      <div><div className="eyebrow">RENTA FIJA · TÍTULOS PÚBLICOS ARGENTINOS</div><h2>Análisis de bonos</h2><p>Todos los títulos del catálogo con sus flujos de fondos: TIR, duration, paridad, interés corrido, ajuste CER con la serie del BCRA, curvas y evolución histórica.</p></div>
+      <div><div className="eyebrow">RENTA FIJA · TÍTULOS PÚBLICOS ARGENTINOS</div><h2>Análisis de bonos</h2><p>Elegí el tipo de bono: cada solapa tiene su panel de títulos, su análisis específico, sus curvas y su gráfico histórico, con flujos de fondos del catálogo conciliado con el MECON.</p></div>
       <button className="secondary-button" onClick={onRefresh}><RefreshCw size={15} /> Actualizar cotizaciones</button>
     </div>
+
+    <nav className="bx-tabs" aria-label="Tipos de bono">
+      {bondTabs.map((t) => <button key={t.id} className={tab === t.id ? 'active' : ''} onClick={() => switchTab(t.id)}>{t.label}<small>{instruments.filter((i) => t.categories.includes(i.category)).length}</small></button>)}
+    </nav>
+    <div className="bx-tab-blurb">{tabDef.blurb}</div>
 
     <section className="panel-card bx-panel">
       <div className="bond-panel-heading"><div><span className="eyebrow">PARÁMETROS GENERALES</span><h3>Liquidación, base de días, precio e inflación proyectada</h3></div><span className="data-count">{quotes.length} especies en Data912 · catálogo al {fmtDate(catalogAsOf)}</span></div>
@@ -369,6 +456,10 @@ export default function BondAnalysis({ quotes, onRefresh }: { quotes: Row[]; onR
         <label><span>BASE DE DESCUENTO DE LA TIR</span><select value={dayCount} onChange={(e) => setDayCount(e.target.value as DayCountConvention)}><option value="ACT/365">ACT/365 (convención de mercado)</option><option value="ACT/360">ACT/360</option><option value="30/360">30/360</option></select></label>
         <label><span>PRECIO A UTILIZAR</span><select value={priceField} onChange={(e) => setPriceField(e.target.value as PriceField)}><option value="c">Último (Data912)</option><option value="px_bid">Bid (punta compradora)</option><option value="px_ask">Ask (punta vendedora)</option><option value="manual">Manual</option></select></label>
         <label><span>INFLACIÓN MENSUAL PROYECTADA (%) · CER</span><input type="number" step="0.01" value={inflation} onChange={(e) => setInflation(e.target.value)} placeholder={cer ? `Implícita: ${fmt(cer.impliedMonthlyPct, 2)}` : 'Esperando serie CER'} /></label>
+        {tab === 'tamar' && <label><span>TAMAR PROYECTADA (TNA %)</span><input type="number" step="0.1" value={tamarInput} onChange={(e) => setTamarInput(e.target.value)} placeholder="Ej. 28,5" /></label>}
+        {tab === 'dl' && <label><span>A3500 ACTUAL ($/USD)</span><input type="number" step="0.01" value={dlSpot} onChange={(e) => setDlSpot(e.target.value)} placeholder="Ej. 1.480" /></label>}
+        {tab === 'dl' && <label><span>A3500 ESPERADO AL VENCIMIENTO</span><input type="number" step="0.01" value={dlFxExp} onChange={(e) => setDlFxExp(e.target.value)} placeholder="Ej. 1.650" /></label>}
+        {tab === 'dl' && <label><span>TASA DE REFERENCIA (TEA %)</span><input type="number" step="0.1" value={refTea} onChange={(e) => setRefTea(e.target.value)} placeholder={interp(lecapCurve, yearFraction(settlementDate, inst.maturity, 'ACT/365') ?? 0) !== null ? `Curva LECAP: ${fmt(interp(lecapCurve, yearFraction(settlementDate, inst.maturity, 'ACT/365') ?? 0), 1)}` : 'Ej. 30'} /></label>}
       </div>
       <div className={`bond-inline-message ${cerState.status === 'error' ? 'bx-warn' : ''}`}>
         {cerState.status === 'loading' && 'Consultando la serie CER del BCRA…'}
@@ -379,10 +470,10 @@ export default function BondAnalysis({ quotes, onRefresh }: { quotes: Row[]; onR
     </section>
 
     <section className="panel-card bx-panel">
-      <div className="bond-panel-heading"><div><span className="eyebrow">PANEL DE TÍTULOS</span><h3>Todos los títulos · TIR a la cotización seleccionada</h3></div>
+      <div className="bond-panel-heading"><div><span className="eyebrow">PANEL DE TÍTULOS</span><h3>{tabDef.label} · TIR a la cotización seleccionada</h3></div>
         <div className="bx-filters">
           <div className="bx-search"><Search size={13} /><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Buscar ticker o nombre" /></div>
-          <select value={category} onChange={(e) => setCategory(e.target.value as Category | 'all')}><option value="all">Todas las categorías</option>{(Object.keys(categoryLabels) as Category[]).map((c) => <option key={c} value={c}>{categoryLabels[c]}</option>)}</select>
+          {tabCats.length > 1 && <select value={category} onChange={(e) => setCategory(e.target.value as Category | 'all')}><option value="all">Todas las categorías</option>{tabCats.map((c) => <option key={c} value={c}>{categoryLabels[c]}</option>)}</select>}
           <button className="text-action" onClick={exportCurve}><Download size={14} /> CSV</button>
         </div>
       </div>
@@ -404,26 +495,26 @@ export default function BondAnalysis({ quotes, onRefresh }: { quotes: Row[]; onR
       <div className="bond-panel-footnote">Con cronograma verificado y cotización en dólares (D o C) se valúan solos los Bonares, Globales, Bonares del Tesoro y BOPREAL; los CER, con la serie del BCRA (la TIR del panel es la real); el resto requiere el pago final proyectado. Cualquier otra especie de Data912 está disponible en el selector del título con carga manual de flujos.</div>
     </section>
 
-    <section className="panel-card bx-panel">
-      <div className="bond-panel-heading"><div><span className="eyebrow">CURVAS DE RENTA FIJA</span><h3>{curveLabels[curveType]}</h3><p>Se calcula con la cotización y la fecha de liquidación elegidas arriba. Cada punto es un título con cronograma verificado y precio en Data912.</p></div>
+    {curveOptions.length > 0 && <section className="panel-card bx-panel">
+      <div className="bond-panel-heading"><div><span className="eyebrow">CURVAS DE RENTA FIJA · {tabDef.label.toUpperCase()}</span><h3>{curveLabels[curveType]}</h3><p>Se calcula con la cotización y la fecha de liquidación elegidas arriba. Cada punto es un título con cronograma verificado y precio en Data912.</p></div>
         <div className="bx-filters">
-          <select value={curveType} onChange={(e) => setCurveType(e.target.value as CurveType)}>{(Object.keys(curveLabels) as CurveType[]).map((c) => <option key={c} value={c}>{curveLabels[c]}</option>)}</select>
-          {(curveType === 'ytm-dur' || curveType === 'ytm-mat' || curveType === 'ytm-wal' || curveType === 'parity-ytm') && <label className="bx-check"><input type="checkbox" checked={curveFit} onChange={(e) => setCurveFit(e.target.checked)} /> Curva ajustada</label>}
+          <select value={curveType} onChange={(e) => setCurveSel(e.target.value as CurveType)}>{curveOptions.map((c) => <option key={c} value={c}>{curveLabels[c]}</option>)}</select>
+          {(curveType === 'ytm-dur' || curveType === 'ytm-mat' || curveType === 'ytm-wal' || curveType === 'parity-ytm' || curveType === 'tem-mat') && <label className="bx-check"><input type="checkbox" checked={curveFit} onChange={(e) => setCurveFit(e.target.checked)} /> Curva ajustada</label>}
           {curveType === 'hist' && <select value={histGroup} onChange={(e) => setHistGroup(e.target.value as 'Globales' | 'Bonares')}><option value="Globales">Globales (ley NY)</option><option value="Bonares">Bonares (ley local)</option></select>}
         </div>
       </div>
       {curveType === 'spread' ? (spreadRows.length ? <div className="bx-chart"><ResponsiveContainer width="100%" height="100%"><BarChart data={spreadRows} margin={{ top: 10, right: 20, bottom: 6, left: 4 }}><CartesianGrid stroke="#e9eef3" strokeDasharray="3 3" /><XAxis dataKey="pair" tick={{ fontSize: 10 }} /><YAxis tick={{ fontSize: 10 }} unit=" pb" /><Tooltip formatter={(v) => `${fmt(Number(v), 0)} pb`} /><RBar dataKey="bps" name="Spread (pb)" fill="#2878bd" /></BarChart></ResponsiveContainer></div> : <div className="bond-empty-flows"><TrendingUp size={21} /><strong>Faltan cotizaciones</strong><span>Se necesitan las cotizaciones del Bonar y del Global de cada par.</span></div>)
-        : curveType === 'real-cer' ? (realCerPoints.length ? <div className="bx-chart tall"><ResponsiveContainer width="100%" height="100%"><ComposedChart margin={{ top: 14, right: 24, bottom: 18, left: 4 }}><CartesianGrid stroke="#e9eef3" strokeDasharray="3 3" /><XAxis type="number" dataKey="x" name="Plazo" tick={{ fontSize: 10 }} domain={['auto', 'auto']} label={{ value: xLabel[curveType], position: 'insideBottom', offset: -8, fontSize: 10 }} /><YAxis type="number" dataKey="y" name={yLabel} unit="%" tick={{ fontSize: 10 }} domain={['auto', 'auto']} /><Tooltip formatter={(v) => fmt(Number(v), 2)} /><Scatter name="CER" data={realCerPoints} fill="#159a80"><LabelList dataKey="id" position="top" style={{ fontSize: 9, fill: '#5d7187' }} /></Scatter></ComposedChart></ResponsiveContainer></div> : <div className="bond-empty-flows"><TrendingUp size={21} /><strong>Sin datos para la curva real</strong><span>Requiere la serie CER del BCRA, fecha de emisión conocida y cotización en Data912.</span></div>)
+        : curveType === 'real-cer' || curveType === 'be-cer' ? ((curveType === 'real-cer' ? realCerPoints : beCerPoints).length ? <div className="bx-chart tall"><ResponsiveContainer width="100%" height="100%"><ComposedChart margin={{ top: 14, right: 24, bottom: 18, left: 4 }}><CartesianGrid stroke="#e9eef3" strokeDasharray="3 3" /><XAxis type="number" dataKey="x" name="Plazo" tick={{ fontSize: 10 }} domain={['auto', 'auto']} label={{ value: xLabel[curveType], position: 'insideBottom', offset: -8, fontSize: 10 }} /><YAxis type="number" dataKey="y" name={yLabel} unit="%" tick={{ fontSize: 10 }} domain={['auto', 'auto']} /><Tooltip formatter={(v) => fmt(Number(v), 2)} /><Scatter name={curveType === 'real-cer' ? 'TIR real' : 'Breakeven'} data={curveType === 'real-cer' ? realCerPoints : beCerPoints} fill="#159a80"><LabelList dataKey="id" position="top" style={{ fontSize: 9, fill: '#5d7187' }} /></Scatter></ComposedChart></ResponsiveContainer></div> : <div className="bond-empty-flows"><TrendingUp size={21} /><strong>Sin datos para la curva</strong><span>{curveType === 'be-cer' ? 'Requiere al menos dos LECAP/BONCAP con cotización (curva de tasa fija) además de los CER con cotización y la serie del BCRA.' : 'Requiere la serie CER del BCRA, fecha de emisión conocida y cotización en Data912.'}</span></div>)
         : curveType === 'hist' ? <>
           {histGroupIds.some((id) => !indicators.get(id)) && <div className="bond-inline-message">Cargando históricos de Data912 para la curva…</div>}
           <div className="bx-chart tall"><ResponsiveContainer width="100%" height="100%"><ComposedChart margin={{ top: 14, right: 24, bottom: 18, left: 4 }}><CartesianGrid stroke="#e9eef3" strokeDasharray="3 3" /><XAxis type="number" dataKey="x" tick={{ fontSize: 10 }} domain={['auto', 'auto']} label={{ value: xLabel.hist, position: 'insideBottom', offset: -8, fontSize: 10 }} /><YAxis type="number" dataKey="y" unit="%" tick={{ fontSize: 10 }} domain={['auto', 'auto']} /><Tooltip formatter={(v) => fmt(Number(v), 2)} /><Legend verticalAlign="top" wrapperStyle={{ fontSize: 10 }} />
             {histCurves.map((c, k) => c.pts.length > 1 && <Line key={c.label} data={c.pts} dataKey="y" name={c.label} type="monotone" stroke={COLORS[k % COLORS.length]} strokeWidth={k === 0 ? 2.6 : 1.6} dot={{ r: 3 }} isAnimationActive={false} />)}
           </ComposedChart></ResponsiveContainer></div></>
         : curvePoints.length > 1 ? <div className="bx-chart tall"><ResponsiveContainer width="100%" height="100%"><ComposedChart margin={{ top: 14, right: 24, bottom: 18, left: 4 }}><CartesianGrid stroke="#e9eef3" strokeDasharray="3 3" /><XAxis type="number" dataKey="x" name="x" tick={{ fontSize: 10 }} domain={['auto', 'auto']} label={{ value: xLabel[curveType], position: 'insideBottom', offset: -8, fontSize: 10 }} /><YAxis type="number" dataKey="y" name={yLabel} tick={{ fontSize: 10 }} domain={['auto', 'auto']} label={{ value: yLabel, angle: -90, position: 'insideLeft', fontSize: 10 }} /><Tooltip formatter={(v) => fmt(Number(v), 2)} /><Legend verticalAlign="top" wrapperStyle={{ fontSize: 10 }} />
-          {groupsPresent.map((g) => <Scatter key={g} name={g} data={curvePoints.filter((p) => p.group === g)} fill={GROUP_COLORS[g]}><LabelList dataKey="id" position="top" style={{ fontSize: 9, fill: '#5d7187' }} /></Scatter>)}
+          {groupsPresent.map((g) => <Scatter key={g} name={g} data={curvePoints.filter((p) => p.group === g)} fill={GROUP_COLORS[g as CurveGroup] ?? COLORS[groupsPresent.indexOf(g) % COLORS.length]}><LabelList dataKey="id" position="top" style={{ fontSize: 9, fill: '#5d7187' }} /></Scatter>)}
           {fit.length > 0 && <Line data={fit} dataKey="y" name="Curva ajustada" stroke="#94a3b8" strokeDasharray="5 4" dot={false} isAnimationActive={false} legendType="plainline" />}
-        </ComposedChart></ResponsiveContainer></div> : <div className="bond-empty-flows"><TrendingUp size={21} /><strong>Sin cotizaciones suficientes</strong><span>Necesito al menos dos títulos en USD con cotización D o C en Data912.</span></div>}
-    </section>
+        </ComposedChart></ResponsiveContainer></div> : <div className="bond-empty-flows"><TrendingUp size={21} /><strong>Sin cotizaciones suficientes</strong><span>{tab === 'hd' ? 'Necesito al menos dos títulos en USD con cotización D o C en Data912.' : tab === 'tamar' ? 'Ingresá la TAMAR proyectada (TNA) y necesito al menos dos títulos con cotización en Data912.' : tab === 'dl' || tab === 'dual' ? 'Estos títulos requieren el pago final proyectado: cargalo en cada título (solapa inferior) para que aparezcan en la curva.' : 'Necesito al menos dos títulos con cotización en Data912.'}</span></div>}
+    </section>}
 
     <section className="panel-card bx-panel">
       <div className="bond-panel-heading"><div><span className="eyebrow">TÍTULO SELECCIONADO</span><h3>{isCustom ? `${customSymbol} · carga manual de flujos` : `${inst.id} · ${inst.name}`}</h3>{!isCustom && <p>{categoryLabels[inst.category]} · vence {fmtDate(inst.maturity)} · {inst.law ?? 'ley no verificada'} · {inst.coupon}</p>}</div>{!isCustom && <span className={`bx-badge ${inst.verification}`}>{badge(inst.verification)}</span>}</div>
@@ -440,7 +531,8 @@ export default function BondAnalysis({ quotes, onRefresh }: { quotes: Row[]; onR
           ? <label><span>PRECIO LIMPIO MANUAL · {inst.currency} / 100 VN</span><input type="number" min="0" step="0.0001" value={manualPrice} onChange={(e) => { setManualPrice(e.target.value); setPriceField('manual'); }} placeholder="Ej. 72,50" /></label>
           : <div className="bx-quote"><span>COTIZACIÓN {viaArs ? '(EN PESOS → USD)' : ''}</span><strong>{price !== null ? fmt(price, 4) : '—'}</strong><small>{`Último ${fmt(num(quote.c), 4)} · bid ${fmt(num(quote.px_bid), 4)} · ask ${fmt(num(quote.px_ask), 4)} · var. ${fmt(num(quote.pct_change), 2)}%`}</small></div>}
         {viaArs && <label><span>TIPO DE CAMBIO ARS/USD</span><input type="number" min="0" step="0.01" value={fxInput} onChange={(e) => setFxInput(e.target.value)} placeholder={Number.isFinite(impliedFx) ? `Implícito ${inst.id}/${inst.id}D: ${fmt(impliedFx, 2)}` : 'Ingresá el tipo de cambio'} /></label>}
-        {!isCustom && inst.manual && inst.category !== 'cer' && <label><span>{inst.manual.label.toUpperCase()}</span><input type="number" min="0" step="0.0001" value={payoff} onChange={(e) => setPayoff(e.target.value)} placeholder="Ej. 128,40" /></label>}
+        {!isCustom && inst.manual && inst.category !== 'cer' && <label><span>{inst.fixedRate || inst.tamar || dlPayoff ? 'PAGO FINAL POR 100 VN (VACÍO = CONTRACTUAL / PROYECTADO)' : inst.manual.label.toUpperCase()}</span><input type="number" min="0" step="0.0001" value={payoff} onChange={(e) => setPayoff(e.target.value)} placeholder={contractPayoff(inst, tamarNum) !== null ? `Contractual: ${fmt(contractPayoff(inst, tamarNum), 4)}` : dlPayoff ? `Con A3500: ${fmt(dlPayoff, 4)}` : 'Ej. 128,40'} /></label>}
+        {!isCustom && inst.category === 'dl' && <label><span>A3500 BASE (EMISIÓN)</span><input type="number" min="0" step="0.01" value={dlBase[inst.id] ?? ''} onChange={(e) => setDlBase((o) => ({ ...o, [inst.id]: e.target.value }))} placeholder="Ej. 1.390" /></label>}
         {!isCustom && inst.cer && <label><span>FECHA DE EMISIÓN · DEFINE EL CER BASE ({inst.cer.issueSource})</span><input type="date" value={issue} onChange={(e) => setIssueOverride((o) => ({ ...o, [inst.id]: e.target.value }))} /></label>}
       </div>
       {isCustom && <div className="bx-grid" style={{ marginTop: 11 }}>
@@ -468,6 +560,60 @@ export default function BondAnalysis({ quotes, onRefresh }: { quotes: Row[]; onR
         <Metric label="CONVEXIDAD" value={fmt(result.convexity, 3)} detail="Curvatura de la relación precio–TIR" />
         <Metric label="DV01" value={fmt(result.dv01, 5)} detail="Cambio de precio por 1 pb de TIR" />
       </div>
+
+      {(tab === 'lecap' || tab === 'tamar') && (() => {
+        const fp = analysis.flows[analysis.flows.length - 1]?.amortization ?? null;
+        const days = yearFraction(settlementDate, inst.maturity, 'ACT/365');
+        const dd = days === null ? null : Math.round(days * 365);
+        const dirty = result.dirtyPrice;
+        const tem = (1 + result.yield) ** (30 / 365) - 1;
+        const tna = fp !== null && dd ? (fp / dirty - 1) * 365 / dd : null;
+        const tnaEq = tem * 365 / 30;
+        const spread = inst.tamar && tamarNum !== undefined ? (tnaEq * 100 - tamarNum) * 100 : null;
+        return <div className="bx-spec">
+          <div className="bond-panel-heading"><div><span className="eyebrow">ANÁLISIS ESPECÍFICO · {tabDef.label.toUpperCase()}</span><h3>Tasas implícitas y pago final</h3><p>{inst.fixedRate ? `Pago final contractual: 100 × (1 + ${fmt(inst.fixedRate.tem, 2)}%)^(días 30/360 / 30), emisión ${fmtDate(inst.fixedRate.issue)}.` : inst.tamar ? `TAMAR + ${fmt(inst.tamar.margin, 1)}% capitalizable (emisión ${fmtDate(inst.tamar.issue)}). El pago final surge de la TAMAR proyectada: aproximación con TNA × 30/365 por mes, sin la TAMAR ya devengada.` : 'Pago final cargado por el usuario.'}</p></div></div>
+          <div className="bond-metrics-grid">
+            <Metric label="PAGO FINAL POR 100 VN" value={fmt(fp, 4)} detail={`Vencimiento ${fmtDate(inst.maturity)} · ${dd ?? '—'} días`} highlight />
+            <Metric label="TIREA" value={fmtPct(result.yield)} detail="Tasa efectiva anual a precio sucio" />
+            <Metric label="TEM IMPLÍCITA" value={fmtPct(tem)} detail="Tasa efectiva mensual equivalente a la TIREA" />
+            <Metric label="TNA IMPLÍCITA" value={tna === null ? '—' : fmtPct(tna)} detail="Rendimiento directo a vencimiento anualizado (ACT/365)" />
+            <Metric label="RENDIMIENTO DIRECTO" value={fp === null ? '—' : fmtPct(fp / dirty - 1)} detail="Pago final / precio − 1, hasta el vencimiento" />
+            {inst.tamar && <Metric label="SPREAD IMPLÍCITO S/ TAMAR" value={spread === null ? 'Ingresá la TAMAR' : `${fmt(spread, 0)} pb`} detail={`Margen de emisión ${fmt(inst.tamar.margin, 1)}% = ${fmt(inst.tamar.margin * 100, 0)} pb`} />}
+          </div>
+        </div>;
+      })()}
+      {tab === 'cer' && analysis.real && (() => {
+        const t = yearFraction(settlementDate, inst.maturity, 'ACT/365') ?? 0;
+        const l = interp(lecapCurve, t);
+        const be = l === null ? null : ((1 + l / 100) / (1 + analysis.real!.yield) - 1) * 100;
+        return <div className="bx-spec">
+          <div className="bond-panel-heading"><div><span className="eyebrow">ANÁLISIS ESPECÍFICO · CER</span><h3>Inflación breakeven contra la curva LECAP</h3><p>Inflación anual que iguala el CER con la tasa fija en pesos del mismo plazo: si la inflación esperada es mayor, el CER rinde más que la LECAP.</p></div></div>
+          <div className="bond-metrics-grid">
+            <Metric label="TIR REAL" value={fmtPct(analysis.real.yield)} detail="Sobre CER; independiente de la inflación proyectada" highlight />
+            <Metric label="TASA FIJA A IGUAL PLAZO" value={l === null ? '—' : `${fmt(l, 2)}%`} detail="TIREA interpolada de la curva LECAP/BONCAP con cotización" />
+            <Metric label="INFLACIÓN BREAKEVEN" value={be === null ? '—' : `${fmt(be, 2)}%`} detail="Anual: (1 + tasa fija) / (1 + TIR real) − 1" />
+            <Metric label="BREAKEVEN MENSUAL" value={be === null ? '—' : `${fmt(((1 + be / 100) ** (1 / 12) - 1) * 100, 2)}%`} detail="Equivalente mensual" />
+          </div>
+        </div>;
+      })()}
+      {tab === 'dl' && (() => {
+        const t = yearFraction(settlementDate, inst.maturity, 'ACT/365');
+        const refInput = refTea.trim() === '' ? NaN : Number(refTea.replace(',', '.'));
+        const ref = Number.isFinite(refInput) ? refInput : interp(lecapCurve, t ?? 0);
+        const base = dlBaseNum;
+        const be = ref !== null && ref !== undefined && t && base > 0 ? result.dirtyPrice * (1 + ref / 100) ** t / 100 * base : null;
+        const dev = be !== null && dlSpotNum > 0 ? be / dlSpotNum - 1 : null;
+        const devAnn = dev !== null && t ? (1 + dev) ** (1 / t) - 1 : null;
+        return <div className="bx-spec">
+          <div className="bond-panel-heading"><div><span className="eyebrow">ANÁLISIS ESPECÍFICO · DÓLAR LINKED</span><h3>Tipo de cambio de equilibrio</h3><p>Supone pago = 100 × A3500 final / A3500 base por 100 VN. El A3500 base surge de la norma de emisión (cargalo arriba); la tasa de referencia es la curva LECAP salvo que ingreses otra.</p></div></div>
+          <div className="bond-metrics-grid">
+            <Metric label="TIR EN PESOS (AL A3500 ESPERADO)" value={fmtPct(result.yield)} detail={dlPayoff ? `Pago proyectado ${fmt(dlPayoff, 2)} por 100 VN` : 'Según el pago final ingresado'} highlight />
+            <Metric label="TASA DE REFERENCIA" value={ref === null || ref === undefined ? '—' : `${fmt(ref, 2)}%`} detail="TEA en pesos a igual plazo" />
+            <Metric label="A3500 DE EQUILIBRIO" value={fmt(be, 2)} detail="Dólar al vencimiento que iguala el rendimiento de la tasa de referencia" />
+            <Metric label="DEVALUACIÓN DE EQUILIBRIO" value={dev === null ? '—' : fmtPct(dev)} detail={devAnn === null ? 'Ingresá A3500 actual y base' : `${fmtPct(devAnn)} anualizada`} />
+          </div>
+        </div>;
+      })()}
 
       <div className="bond-results-grid">
         <section className="panel-card bond-sensitivity-panel">
