@@ -13,6 +13,7 @@ import {
   ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from 'recharts';
 import { calculateMetrics, csvFromRows, num, sortedBars, toBase100, type Bar } from '@/lib/analytics';
+import { FxHistoryChart, useFxData } from '@/components/FxHistory';
 import { historicalTypes, marketPanels, riskEndpoints, type MarketPanel, type HistoricalType } from '@/lib/catalog';
 import BondAnalysis from '@/components/BondAnalysis';
 
@@ -184,9 +185,13 @@ export default function Dashboard() {
   const cclRows = liveData.ccl ?? [];
   const stocks = liveData.arg_stocks ?? [];
   const bonds = liveData.arg_bonds ?? [];
+  const fx = useFxData();
+  const mayo = fx.mayorista?.value ?? null;
   const mepMark = num(mepRows[0]?.mark ?? mepRows[0]?.close);
   const cclMark = num(cclRows[0]?.CCL_mark ?? cclRows[0]?.CCL_close);
   const dollarGap = mepMark && cclMark ? (cclMark / mepMark - 1) * 100 : null;
+  const gapMepMay = mayo && mepMark ? (mepMark / mayo - 1) * 100 : null;
+  const gapCclMay = mayo && cclMark ? (cclMark / mayo - 1) * 100 : null;
   const stocksUp = stocks.filter((r) => (num(r.pct_change) ?? 0) > 0).length;
   const stocksDown = stocks.filter((r) => (num(r.pct_change) ?? 0) < 0).length;
   const stocksFlat = Math.max(0, stocks.length - stocksUp - stocksDown);
@@ -298,10 +303,10 @@ export default function Dashboard() {
       {section === 'overview' && <>
         <div className="welcome-row"><div><div className="eyebrow">TABLERO DE INVESTIGACIÓN · ARGENTINA</div><h1>Mercados financieros</h1><p>Un espacio de seguimiento y análisis de activos locales e internacionales.</p></div><div className="welcome-meta"><span className="meta-label"><Clock3 size={13} /> CONSULTA DE DATOS</span><strong>{lastUpdateLabel}</strong><small>Última respuesta del proveedor</small></div></div>
         <div className="metrics-grid">
-          <MetricCard label="DÓLAR MEP · MARK" value={mepMark ? `$ ${fmt(mepMark)}` : '—'} sub={mepRows[0]?.ticker ? `Referencia ${String(mepRows[0].ticker)}` : 'Esperando cotización'} icon={<Wallet size={17} />} />
-          <MetricCard label="DÓLAR CCL · MARK" value={cclMark ? `$ ${fmt(cclMark)}` : '—'} sub="Contado con liquidación" icon={<ArrowLeftRight size={17} />} tone="violet" />
-          <MetricCard label="ACCIONES ARGENTINAS" value={stocks.length ? fmtInt(stocks.length) : '—'} sub={`${stocksUp} al alza · ${stocksDown} a la baja · ${stocksFlat} sin cambio`} icon={<TrendingUp size={17} />} tone="green" />
-          <MetricCard label="BONOS SOBERANOS" value={bonds.length ? fmtInt(bonds.length) : '—'} sub="Especies devueltas por el panel" icon={<Landmark size={17} />} tone="amber" />
+          <MetricCard label="DÓLAR MAYORISTA · BCRA" value={mayo ? `$ ${fmt(mayo)}` : '—'} sub={fx.mayorista ? `Com. A 3500 · ${formatDate(fx.mayorista.date)}` : fx.status === 'loading' ? 'Consultando BCRA…' : 'Sin dato del BCRA'} icon={<Landmark size={17} />} tone="green" />
+          <MetricCard label="DÓLAR MEP · MARK" value={mepMark ? `$ ${fmt(mepMark)}` : '—'} sub={gapMepMay !== null ? `Brecha vs. mayorista ${fmtPct(gapMepMay)}` : mepRows[0]?.ticker ? `Referencia ${String(mepRows[0].ticker)}` : 'Esperando cotización'} icon={<Wallet size={17} />} />
+          <MetricCard label="DÓLAR CCL · MARK" value={cclMark ? `$ ${fmt(cclMark)}` : '—'} sub={gapCclMay !== null ? `Brecha vs. mayorista ${fmtPct(gapCclMay)}` : 'Contado con liquidación'} icon={<ArrowLeftRight size={17} />} tone="violet" />
+          <MetricCard label="BRECHA CCL / MEP" value={dollarGap !== null ? fmtPct(dollarGap) : '—'} sub={`MEP ${gapMepMay !== null ? fmtPct(gapMepMay) : '—'} · CCL ${gapCclMay !== null ? fmtPct(gapCclMay) : '—'} vs. mayorista`} icon={<TrendingUp size={17} />} tone="amber" />
         </div>
 
         <div className="overview-grid">
@@ -311,12 +316,15 @@ export default function Dashboard() {
             {stocks.length ? <div className="compact-table-wrap"><table className="data-table"><thead><tr><th>Especie</th><th>Último</th><th>Variación</th><th>Volumen</th></tr></thead><tbody>{[...stocks].sort((a,b) => (num(b.pct_change) ?? -999) - (num(a.pct_change) ?? -999)).slice(0, 7).map((r, i) => <tr key={`${String(r.symbol)}-${i}`}><td className="ticker-cell">{String(r.symbol ?? '—')}</td><td>{fmt(r.c)}</td><td className={pctClass(r.pct_change)}>{fmtPct(r.pct_change)}</td><td>{fmtInt(r.v)}</td></tr>)}</tbody></table></div> : <EmptyState icon={<Activity size={20} />} title="Sin datos de mercado" body={marketErrors.arg_stocks || 'El panel se completa cuando responda la API.'} />}
           </section>
           <section className="panel-card fx-card">
-            <div className="panel-title"><div><span className="eyebrow">TIPOS DE CAMBIO FINANCIEROS</span><h3>Brecha MEP / CCL</h3></div><IconBox tone="violet"><ArrowLeftRight size={17} /></IconBox></div>
-            <div className="fx-values"><div><span>MEP MARK</span><strong>{mepMark ? `$ ${fmt(mepMark)}` : '—'}</strong></div><div className="fx-divider"><ArrowLeftRight size={16} /></div><div><span>CCL MARK</span><strong>{cclMark ? `$ ${fmt(cclMark)}` : '—'}</strong></div></div>
-            <div className="spread-box"><span>Diferencia relativa CCL vs. MEP</span><strong className={dollarGap !== null ? pctClass(dollarGap) : ''}>{dollarGap !== null ? fmtPct(dollarGap) : '—'}</strong><small>Calculada con los valores mark disponibles en la respuesta.</small></div>
+            <div className="panel-title"><div><span className="eyebrow">TIPOS DE CAMBIO FINANCIEROS</span><h3>Brechas cambiarias</h3></div><IconBox tone="violet"><ArrowLeftRight size={17} /></IconBox></div>
+            <div className="fx-values"><div><span>MAYORISTA</span><strong>{mayo ? `$ ${fmt(mayo)}` : '—'}</strong></div><div className="fx-divider"><ArrowLeftRight size={16} /></div><div><span>MEP MARK</span><strong>{mepMark ? `$ ${fmt(mepMark)}` : '—'}</strong></div><div className="fx-divider"><ArrowLeftRight size={16} /></div><div><span>CCL MARK</span><strong>{cclMark ? `$ ${fmt(cclMark)}` : '—'}</strong></div></div>
+            <div className="spread-box"><span>MEP vs. mayorista</span><strong className={gapMepMay !== null ? pctClass(gapMepMay) : ''}>{gapMepMay !== null ? fmtPct(gapMepMay) : '—'}</strong><small>CCL vs. mayorista: {gapCclMay !== null ? fmtPct(gapCclMay) : '—'}</small></div>
+            <div className="spread-box" style={{ marginTop: 8 }}><span>Diferencia relativa CCL vs. MEP</span><strong className={dollarGap !== null ? pctClass(dollarGap) : ''}>{dollarGap !== null ? fmtPct(dollarGap) : '—'}</strong><small>Calculada con los valores mark disponibles en la respuesta.</small></div>
             <div className="panel-footnote">No representa una brecha cambiaria oficial ni una cotización ejecutable.</div>
           </section>
         </div>
+
+        <FxHistoryChart fx={fx} />
 
         <section className="panel-card quick-access"><div className="panel-title"><div><span className="eyebrow">HERRAMIENTAS DE TRABAJO</span><h3>Explorá los módulos</h3></div></div><div className="quick-grid">
           <button className="quick-card" onClick={() => navigate('markets')}><IconBox><Table2 size={18} /></IconBox><strong>Explorador de mercados</strong><span>Acciones, bonos, CEDEARs, ON, letras y más.</span><ChevronRight size={16} /></button>
